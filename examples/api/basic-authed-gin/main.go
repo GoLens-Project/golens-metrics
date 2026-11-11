@@ -1,7 +1,7 @@
 // Command authed-gin demonstrates the "Custom Middleware / API-Only" security
-// mode: GoLens's built-in declarative auth is left DISABLED, and the raw,
-// unprotected dashboard handlers (DashboardHandler / DataHandler) are mounted
-// behind the application's OWN Gin authentication middleware.
+// mode: GoLens's built-in declarative auth is left DISABLED, and the full
+// dashboard (mounted in one piece via MountUI) is gated by the application's
+// OWN Gin authentication middleware.
 //
 // This is the pattern to use when your app already has a security stack
 // (HTTP Basic, JWT, sessions, OAuth, ...) that must gate /metrics the same way
@@ -10,13 +10,12 @@
 //
 // Run:
 //
-//	GOLENS_ADMIN_USER=admin GOLENS_ADMIN_PASS=secret \
-//	  go run examples/authed-gin/main.go
+//	go run ./examples/api/basic-authed-gin
 //
 // Then:
 //
-//	curl -u admin:secret http://localhost:8080/metrics        # dashboard HTML
-//	curl -u admin:secret http://localhost:8080/metrics/data    # JSON (Accept: application/json)
+//	curl -u test:testpw http://localhost:8080/metrics          # dashboard HTML
+//	curl -u test:testpw http://localhost:8080/metrics/data     # JSON (Accept: application/json)
 //	curl http://localhost:8080/metrics                         # 401 (no credentials)
 package main
 
@@ -65,6 +64,30 @@ func main() {
 	}
 	defer registry.Close()
 
+	r := newEngine(registry)
+
+	// GoLens's RED middleware still wraps the whole engine.
+	srv := &http.Server{Addr: ":8080", Handler: registry.Middleware(r)}
+	go func() {
+		log.Println("GoLens (authed-gin) listening on :8080 — /metrics requires basic auth")
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+// newEngine builds the Gin engine: the public application route plus the
+// /metrics group behind basic auth. The bare dashboard path is served
+// directly, and every sub-path (data, static assets, config, hooks, alerts,
+// ...) falls through to the full MountUI mount on a plain net/http mux — the
+// catch-all keeps the same auth middleware in front of all of it, including
+// routes GoLens adds to MountUI later.
+func newEngine(registry *golens.Registry) *gin.Engine {
 	user := "test"
 	pass := "testpw"
 	if user == "" || pass == "" {
@@ -80,39 +103,23 @@ func main() {
 		c.String(http.StatusOK, "hello from authed-gin\n")
 	})
 
-	// --- protected /metrics group: raw GoLens handlers behind our auth ---
+	// --- protected /metrics group: GoLens dashboard behind our auth ---
+	mux := http.NewServeMux()
+	registry.MountUI(mux)
+
 	metrics := r.Group("/metrics", basicAuthMiddleware(user, pass))
 	{
 		// Main dashboard HTML.
 		metrics.GET("", gin.WrapF(registry.DashboardHandler))
-		// HTMX polling target (JSON or HTML fragment).
-		metrics.GET("/data", gin.WrapF(registry.DataHandler))
-		// Per-endpoint latency JSON for the percentile chart.
-		metrics.GET("/endpoints", gin.WrapH(registry.EndpointsHTTPHandler()))
-		// Runtime metrics history for time-series charts.
-		metrics.GET("/history", gin.WrapH(registry.HistoryHTTPHandler()))
-		// Alert subsystem.
-		metrics.GET("/alerts", gin.WrapH(registry.AlertsPageHTTPHandler()))
-		metrics.GET("/alerts/rules", gin.WrapH(registry.AlertRulesHTTPHandler()))
-		metrics.POST("/alerts/rules", gin.WrapH(registry.AlertRulesHTTPHandler()))
-		metrics.DELETE("/alerts/rules/:id", gin.WrapH(registry.AlertRulesDeleteHTTPHandler()))
-		metrics.GET("/alerts/log", gin.WrapH(registry.AlertLogHTTPHandler()))
-		metrics.GET("/alerts/templates", gin.WrapH(registry.AlertTemplatesHTTPHandler()))
+		// Everything else (static assets, config, hooks, data, alerts, ...)
+		// comes from the full MountUI mount.
+		metrics.Any("/*path", gin.WrapH(mux))
 	}
+	// The favicon sits outside the /metrics subtree the catch-all covers, so
+	// it needs its own route — same mux, same auth.
+	r.GET("/favicon.ico", basicAuthMiddleware(user, pass), gin.WrapH(mux))
 
-	// GoLens's RED middleware still wraps the whole engine.
-	srv := &http.Server{Addr: ":8080", Handler: registry.Middleware(r)}
-	go func() {
-		log.Println("GoLens (authed-gin) listening on :8080 — /metrics requires basic auth")
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("listen: %v", err)
-		}
-	}()
-
-	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
+	return r
 }
 
 // basicAuthMiddleware is an application-owned HTTP Basic Auth middleware. It is
