@@ -188,7 +188,7 @@ func TestDashboardConfigDBDeleteRemovesRow(t *testing.T) {
 	r := newConfigRegistry(t, cfg)
 	h := r.dashboardConfigHandler()
 
-	r.PresetDashboardSections(DashboardSection{ID: "preset", Items: []string{BlockAllMetrics}})
+	r.PresetDashboardSections(DashboardSection{ID: "preset", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}})
 	rec := configRequest(h, http.MethodPut, `{"version":1,"order":{},"sections":[{"id":"saved","items":["internals"]}]}`)
 	if rec.Code != 200 {
 		t.Fatalf("PUT status = %d, body %s", rec.Code, rec.Body.String())

@@ -51,6 +51,7 @@ func (r *Registry) MountUI(mux *http.ServeMux) {
 	mux.Handle("/metrics/config", wrap(r.dashboardConfigHandler()))
 	mux.Handle("/metrics/static/", wrap(staticHandler.ServeHTTP))
 	mux.Handle("/favicon.ico", wrap(r.faviconHandler))
+	mux.Handle("GET /metrics/embed/{kind}/{id}", wrap(r.embedHandler()))
 
 	// Alert subsystem routes.
 	if r.alerter != nil {
@@ -159,6 +160,15 @@ func (r *Registry) HistoryHTTPHandler() http.Handler {
 	return r.metricsHistoryHandler()
 }
 
+// EmbedHTTPHandler returns the raw, unprotected embed handler for mounting on
+// custom routers. Returns nil if the UI is disabled.
+func (r *Registry) EmbedHTTPHandler() http.Handler {
+	if !r.cfg.UI.Enabled {
+		return nil
+	}
+	return r.embedHandler()
+}
+
 // AlertsPageHTTPHandler returns the alerts dashboard page handler.
 // Returns nil if alerts are disabled.
 func (r *Registry) AlertsPageHTTPHandler() http.Handler {
@@ -224,7 +234,7 @@ func (r *Registry) AlertTemplatesHTTPHandler() http.Handler {
 type sectionView struct {
 	ID        string
 	Name      string
-	Items     []string // well-known block ids, render order
+	Items     []struct{ ID, Size string } // well-known block ids with optional per-item grid span, render order
 	Hidden    bool     // nothing to show yet: no rendered blocks and no panel items
 	Parent    string   // section id this band nests under; empty = top level
 	Timeframe string   // chart-window override for this band; empty = follow global
@@ -250,17 +260,18 @@ func buildSectionViews(secs []DashboardSection, runtimeEnabled bool, hookCards [
 		v := sectionView{ID: s.ID, Name: s.Name, Parent: s.Parent, Timeframe: s.Timeframe}
 		hasPanels := false
 		for _, item := range s.Items {
-			if !wellKnownBlocks[item] {
+			id := item.ID
+			if !wellKnownBlocks[id] {
 				hasPanels = true // panel ids are placed client-side
 				continue
 			}
-			if item == BlockRuntimeHealth && !runtimeEnabled {
+			if id == BlockRuntimeHealth && !runtimeEnabled {
 				continue
 			}
-			if item == BlockHooks && len(hookCards) == 0 {
+			if id == BlockHooks && len(hookCards) == 0 {
 				continue
 			}
-			v.Items = append(v.Items, item)
+			v.Items = append(v.Items, struct{ ID, Size string }{id, item.Size})
 		}
 		v.hasPanels = hasPanels
 		v.Hidden = len(v.Items) == 0 && !hasPanels
@@ -310,45 +321,60 @@ func settleHidden(n *secRender) bool {
 	return content
 }
 
+// metricsPageData builds the shared page-data map for both the dashboard page
+// and embed documents. snaps are the snapshots the cards render from (the
+// dashboard page passes all of them; a chart embed passes only the panel's).
+// opts carries the per-panel chart/size overrides; a chart embed passes the
+// single panel's options so its card renders with its saved span. The embed
+// handler passes a filtered section list and embed=true; everything else
+// (template, polling, client bootstrap) is identical — one rendering path,
+// no second stack.
+func (r *Registry) metricsPageData(snaps []MetricSnapshot, secs []DashboardSection, opts cardOptions, embed bool) map[string]interface{} {
+	intervalMs := r.cfg.UI.PollInterval.Milliseconds()
+	if intervalMs <= 0 {
+		intervalMs = 5000
+	}
+	hookCards := buildHookCards(snaps)
+	r.dashMu.Lock()
+	tf := r.dash.Timeframe
+	r.dashMu.Unlock()
+	secsJSON, err := json.Marshal(secs)
+	if err != nil {
+		secsJSON = []byte("[]")
+	}
+	data := map[string]interface{}{
+		"PollMs":            intervalMs,
+		"PollSec":           intervalMs / 1000,
+		"Cards":             buildCardsOpts(snaps, opts),
+		"HookCards":         hookCards,
+		"SectionsJSON":      template.JS(secsJSON),
+		"Timeframe":         tf,
+		"Timeframes":        timeframeChoices,
+		"Interval":          r.cfg.UI.PollInterval.String(),
+		"RuntimeEnabled":    r.cfg.RuntimeMetrics.Enabled,
+		"ProjectName":       r.cfg.ProjectName,
+		"DashboardSubtitle": r.cfg.DashboardSubtitle,
+		"MaxLabelSeries":    r.cfg.MaxLabelSeriesPerMetric,
+		"AlertsEnabled":     r.alerter != nil,
+		"HasNotifier":       r.alerter != nil && r.alerter.HasNotifier(),
+		"PanelCols":         panelWidths(),
+		"PanelRows":         panelHeights(),
+		"Embed":             embed,
+	}
+	// The section tree carries the page data down the recursion, so the
+	// block templates keep reading it as $ at any depth.
+	data["Sections"] = sectionTree(buildSectionViews(secs, r.cfg.RuntimeMetrics.Enabled, hookCards), data)
+	return data
+}
+
 // metricsPageHandler renders the full dashboard shell. The card grid is
 // refreshed by HTMX polling /metrics/data.
 func (r *Registry) metricsPageHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		intervalMs := r.cfg.UI.PollInterval.Milliseconds()
-		if intervalMs <= 0 {
-			intervalMs = 5000
-		}
-		snaps := r.Snapshots()
-		hookCards := buildHookCards(snaps)
-		// The effective section list drives both the rendered bands and the
-		// client bootstrap, so the two can never diverge.
 		r.dashMu.Lock()
 		secs := r.effectiveSections(r.dash)
-		tf := r.dash.Timeframe
 		r.dashMu.Unlock()
-		secsJSON, err := json.Marshal(secs)
-		if err != nil {
-			secsJSON = []byte("[]")
-		}
-		data := map[string]interface{}{
-			"PollMs":            intervalMs,
-			"PollSec":           intervalMs / 1000,
-			"Cards":             buildCardsOpts(snaps, r.cardOptions()),
-			"HookCards":         hookCards,
-			"SectionsJSON":      template.JS(secsJSON),
-			"Timeframe":         tf,
-			"Timeframes":        timeframeChoices,
-			"Interval":          r.cfg.UI.PollInterval.String(),
-			"RuntimeEnabled":    r.cfg.RuntimeMetrics.Enabled,
-			"ProjectName":       r.cfg.ProjectName,
-			"DashboardSubtitle": r.cfg.DashboardSubtitle,
-			"MaxLabelSeries":    r.cfg.MaxLabelSeriesPerMetric,
-			"AlertsEnabled":     r.alerter != nil,
-			"HasNotifier":       r.alerter != nil && r.alerter.HasNotifier(),
-		}
-		// The section tree carries the page data down the recursion, so the
-		// block templates keep reading it as $ at any depth.
-		data["Sections"] = sectionTree(buildSectionViews(secs, r.cfg.RuntimeMetrics.Enabled, hookCards), data)
+		data := r.metricsPageData(r.Snapshots(), secs, r.cardOptions(), false)
 		// Render to a buffer first so a template error never produces a
 		// half-written response (which would force a superfluous WriteHeader).
 		var buf bytes.Buffer
@@ -630,11 +656,13 @@ type httpColumn struct {
 }
 
 // cardOptions carries the persisted dashboard customization into the card
-// builders: the HTTP status card view and per-panel chart/size overrides for
-// pinned metrics. Zero values mean server defaults.
+// builders: the HTTP status card view, per-panel chart/size overrides for
+// pinned metrics, and per-card grid spans from card_sizes. Zero values mean
+// server defaults.
 type cardOptions struct {
-	HTTPView string
-	panels   map[string]DashboardPanel // keyed by metric name
+	HTTPView  string
+	CardSizes map[string]string // metric name -> grid span "WxH"
+	panels    map[string]DashboardPanel // keyed by metric name
 }
 
 // cardOptions snapshots the persisted dashboard document into builder options.
@@ -642,7 +670,7 @@ func (r *Registry) cardOptions() cardOptions {
 	r.dashMu.Lock()
 	d := r.dash
 	r.dashMu.Unlock()
-	o := cardOptions{HTTPView: d.HTTPCardView}
+	o := cardOptions{HTTPView: d.HTTPCardView, CardSizes: d.CardSizes}
 	if len(d.Panels) > 0 {
 		o.panels = make(map[string]DashboardPanel, len(d.Panels))
 		for _, p := range d.Panels {
@@ -657,8 +685,10 @@ func (r *Registry) cardOptions() cardOptions {
 // (buildCards) and hooks (buildHookCards) builders so their defaults can never
 // diverge per name-pattern. p carries the pinned panel's chart/size overrides;
 // its zero value keeps the defaults derived from the metric kind, so persisted
-// configs saved before these fields existed render unchanged.
-func applyCardDefaults(c *metricCard, s MetricSnapshot, p DashboardPanel) {
+// configs saved before these fields existed render unchanged. cardSizes
+// (metric name -> grid span "WxH") gives individual cards their own span; an
+// unset metric keeps the default cell.
+func applyCardDefaults(c *metricCard, s MetricSnapshot, p DashboardPanel, cardSizes map[string]string) {
 	switch s.Type {
 	case "counter":
 		c.Badge = "COUNTER"
@@ -705,10 +735,14 @@ func applyCardDefaults(c *metricCard, s MetricSnapshot, p DashboardPanel) {
 
 	// Grid span preset: the panel's saved width×height span wins, otherwise
 	// histograms get the wider span their bar rows need. "" renders the
-	// default 4×4 cell.
+	// default 4×4 cell. Per-card sizes (card_sizes) apply when neither a
+	// panel size nor a default bars span is set — cards belong to the
+	// metric, not the placement, so the map wins over the "bars" default.
 	switch {
 	case p.Size != "":
 		c.Size = p.Size
+	case cardSizes[s.Name] != "":
+		c.Size = cardSizes[s.Name]
 	case c.View == "bars":
 		c.Size = "8x4"
 	}
@@ -794,7 +828,7 @@ func buildCardsOpts(snaps []MetricSnapshot, o cardOptions) []metricCard {
 			continue
 		}
 		c := metricCard{Snapshot: s}
-		applyCardDefaults(&c, s, o.panels[s.Name])
+		applyCardDefaults(&c, s, o.panels[s.Name], o.CardSizes)
 		cards = append(cards, c)
 	}
 
@@ -814,7 +848,7 @@ func buildHookCards(snaps []MetricSnapshot) []metricCard {
 			continue
 		}
 		c := metricCard{Snapshot: s, Hook: true}
-		applyCardDefaults(&c, s, DashboardPanel{})
+		applyCardDefaults(&c, s, DashboardPanel{}, nil)
 		cards = append(cards, c)
 	}
 	return cards
@@ -1077,11 +1111,11 @@ const dashboardSrc = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/x-icon" href="/favicon.ico">
-<title>{{.ProjectName}} Metrics</title>
+<title>{{.ProjectName}} Metrics{{if .Embed}} — Embed{{end}}</title>
 <link rel="stylesheet" href="/metrics/static/styles.css">
 <script src="/metrics/static/htmx.min.js" defer></script>
 <script>
-  window.GoLensConfig = { pollMs: {{.PollMs}}, hasNotifier: {{if .HasNotifier}}true{{else}}false{{end}}, alertsEnabled: {{if .AlertsEnabled}}true{{else}}false{{end}}, sections: {{.SectionsJSON}} };
+  window.GoLensConfig = { pollMs: {{.PollMs}}, hasNotifier: {{if .HasNotifier}}true{{else}}false{{end}}, alertsEnabled: {{if .AlertsEnabled}}true{{else}}false{{end}}, sections: {{.SectionsJSON}}, panelCols: {{.PanelCols}}, panelRows: {{.PanelRows}} };
 </script>
 <script>
   // Apply the saved theme before paint to avoid a flash of the wrong theme.
@@ -1097,8 +1131,9 @@ const dashboardSrc = `<!DOCTYPE html>
 <script src="/metrics/static/dashboard.js" defer></script>
 <script defer src="/metrics/static/alpine.min.js"></script>
 </head>
-<body>
+<body data-embed="{{if .Embed}}1{{end}}">
 
+{{if not .Embed}}
 <!-- Header -->
 <header class="topbar">
   <div class="wrap topbar-inner row">
@@ -1138,6 +1173,7 @@ const dashboardSrc = `<!DOCTYPE html>
     <button id="theme-toggle" title="toggle theme" onclick="toggleTheme()" class="btn btn-icon">🌙</button>
   </div>
 </header>
+{{end}}
 
 <main class="wrap stack">
   {{range .Sections}}{{template "sec" .}}{{end}}
@@ -1173,17 +1209,26 @@ const dashboardSrc = `<!DOCTYPE html>
   </div>
   <div class="sec-body">
     {{range .Items}}
-    <div class="sec-block" data-block="{{.}}" draggable="true">
+    <div class="sec-block{{if .Size}} card-{{.Size}}{{end}}" data-block="{{.ID}}" draggable="true">
       <span class="block-actions edit-only">
-        <button type="button" class="move-btn" title="move earlier" aria-label="Move {{.}} earlier" onclick="moveSectionItem(this,-1)">&larr;</button>
-        <button type="button" class="move-btn" title="move later" aria-label="Move {{.}} later" onclick="moveSectionItem(this,1)">&rarr;</button>
+        <button type="button" class="move-btn" title="move earlier" aria-label="Move {{.ID}} earlier" onclick="moveSectionItem(this,-1)">&larr;</button>
+        <button type="button" class="move-btn" title="move later" aria-label="Move {{.ID}} later" onclick="moveSectionItem(this,1)">&rarr;</button>
+        <select class="block-size block-cols" title="block width: chart-grid columns" aria-label="Block width" onchange="setBlockSize(this)">
+          <option value="">w</option>
+          {{range $.Data.PanelCols}}<option value="{{.}}">{{.}}</option>{{end}}
+        </select>
+        <span class="block-size-x" aria-hidden="true">×</span>
+        <select class="block-size block-rows" title="block height: 4rem grid rows" aria-label="Block height" onchange="setBlockSize(this)">
+          <option value="">h</option>
+          {{range $.Data.PanelRows}}<option value="{{.}}">{{.}}</option>{{end}}
+        </select>
       </span>
-      {{if eq . "runtime-health"}}{{template "block-runtime" $.Data}}
-      {{else if eq . "histogram"}}{{template "block-histogram" $.Data}}
-      {{else if eq . "hooks"}}{{template "block-hooks" $.Data}}
-      {{else if eq . "all-metrics"}}{{template "block-all-metrics" $.Data}}
-      {{else if eq . "endpoint-latency"}}{{template "block-endpoints" $.Data}}
-      {{else if eq . "internals"}}{{template "block-internals" $.Data}}
+      {{if eq .ID "runtime-health"}}{{template "block-runtime" $.Data}}
+      {{else if eq .ID "histogram"}}{{template "block-histogram" $.Data}}
+      {{else if eq .ID "hooks"}}{{template "block-hooks" $.Data}}
+      {{else if eq .ID "all-metrics"}}{{template "block-all-metrics" $.Data}}
+      {{else if eq .ID "endpoint-latency"}}{{template "block-endpoints" $.Data}}
+      {{else if eq .ID "internals"}}{{template "block-internals" $.Data}}
       {{end}}
     </div>
     {{end}}
@@ -1228,18 +1273,12 @@ const dashboardSrc = `<!DOCTYPE html>
         <div class="row-tight">
           <select id="add-chart-cols" class="input" title="chart width: columns of the 12-column grid" aria-label="Chart width">
             <option value="">w</option>
-            <option value="4">4</option>
-            <option value="6">6</option>
-            <option value="8">8</option>
-            <option value="10">10</option>
-            <option value="12">12</option>
+            {{range .PanelCols}}<option value="{{.}}">{{.}}</option>{{end}}
           </select>
           <span class="pin-size-x" aria-hidden="true">×</span>
           <select id="add-chart-rows" class="input" title="chart height: 4rem grid rows" aria-label="Chart height">
             <option value="">h</option>
-            <option value="2">2</option>
-            <option value="4">4</option>
-            <option value="6">6</option>
+            {{range .PanelRows}}<option value="{{.}}">{{.}}</option>{{end}}
           </select>
         </div>
       </div>
@@ -1647,6 +1686,13 @@ const cardsSrc = `{{define "cards"}}
         {{end}}
         <button type="button" class="move-btn" title="move earlier" aria-label="Move {{.Snapshot.Name}} earlier" onclick="moveGridCard(this,-1)">&larr;</button>
         <button type="button" class="move-btn" title="move later" aria-label="Move {{.Snapshot.Name}} later" onclick="moveGridCard(this,1)">&rarr;</button>
+        <select class="card-size card-cols" title="card width: chart-grid columns" aria-label="Card width" onchange="setCardSize(this)">
+          <option value="">w</option>
+        </select>
+        <span class="card-size-x" aria-hidden="true">×</span>
+        <select class="card-size card-rows" title="card height: 4rem grid rows" aria-label="Card height" onchange="setCardSize(this)">
+          <option value="">h</option>
+        </select>
       </span>
     </div>
     <p class="card-desc">{{or .Snapshot.Description "—"}}</p>

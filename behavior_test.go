@@ -112,7 +112,7 @@ func TestDashboardSectionsSeedOnceAcrossRestarts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dash.json")
 	cfg := DefaultConfig()
 	cfg.UI.DashboardConfig = path
-	cfg.UI.DashboardSections = []DashboardSection{{ID: "from-yaml", Items: []string{BlockAllMetrics}}}
+	cfg.UI.DashboardSections = []DashboardSection{{ID: "from-yaml", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}}}
 
 	rA := newConfigRegistry(t, cfg)
 	if ids := sectionIDs(getDashboardConfig(t, rA)); !sameStrings(ids, []string{"from-yaml"}) {

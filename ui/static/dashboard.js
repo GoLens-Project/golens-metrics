@@ -244,7 +244,10 @@ function normalizeSections(d) {
   });
   d.panels.forEach(function (p) { delete droppedIDs[p.id]; });
   (d.sections || []).forEach(function (s) {
-    if (s.items && s.items.length) s.items = s.items.filter(function (id) { return !droppedIDs[id]; });
+    if (s.items && s.items.length) s.items = s.items.filter(function (it) {
+      var id = typeof it === 'string' ? it : it.id;
+      return !droppedIDs[id];
+    });
   });
   // A panel id may repeat across sections (multi-band copies) but never
   // twice within one band: the PUT validator rejects that and a rejected
@@ -253,14 +256,15 @@ function normalizeSections(d) {
   (d.sections || []).forEach(function (s) {
     if (!s.items || !s.items.length) return;
     var seenItem = {};
-    s.items = s.items.filter(function (id) {
+    s.items = s.items.filter(function (it) {
+      var id = typeof it === 'string' ? it : it.id;
       if (seenItem[id]) return false;
       seenItem[id] = true;
       return true;
     });
   });
   var placed = {};
-  d.sections.forEach(function (s) { (s.items || []).forEach(function (id) { placed[id] = true; }); });
+  d.sections.forEach(function (s) { (s.items || []).forEach(function (it) { placed[typeof it === 'string' ? it : it.id] = true; }); });
   var host = null;
   d.sections.forEach(function (s) { if (s.id === 'my-charts') host = s; });
   if (!host) host = d.sections[d.sections.length - 1];
@@ -564,8 +568,8 @@ var RESERVED_BLOCK_IDS = ['runtime-health', 'histogram', 'hooks', 'all-metrics',
 // dropdowns accept. A size renders as the card-<cols>x<rows> span class;
 // anything else (legacy sm/md/lg, unknown) falls back to the default 4×4
 // cell.
-var PANEL_COLS = ['4', '6', '8', '10', '12'];
-var PANEL_ROWS = ['2', '4', '6'];
+var PANEL_COLS = ['2', '4', '6', '8', '10', '12'];
+var PANEL_ROWS = ['2', '4', '6', '8', '10', '12'];
 
 // validPanelSize reports whether s is a canonical "WxH" span with both axes
 // in the vocabulary.
@@ -579,7 +583,7 @@ function validPanelSize(s) {
 // placementCount counts a panel id's placements across all bands.
 function placementCount(id) {
   var n = 0;
-  (dashCfg.sections || []).forEach(function (s) { (s.items || []).forEach(function (x) { if (x === id) n++; }); });
+  (dashCfg.sections || []).forEach(function (s) { (s.items || []).forEach(function (x) { if ((typeof x === 'string' ? x : x.id) === id) n++; }); });
   return n;
 }
 
@@ -610,10 +614,11 @@ function placePanel(id) {
   var s = sectionForPanels();
   if (!s) return false;
   if (!s.items) s.items = [];
-  if (s.items.indexOf(id) >= 0) {
+  if (s.items.some(function (x) { return (typeof x === 'string' ? x : x.id) === id; })) {
     s = null;
     for (var i = 0; i < dashCfg.sections.length && !s; i++) {
-      if (!dashCfg.sections[i].items || dashCfg.sections[i].items.indexOf(id) < 0) s = dashCfg.sections[i];
+      if (!dashCfg.sections[i].items || dashCfg.sections[i].items.some(function (x) { return (typeof x === 'string' ? x : x.id) === id; })) continue;
+      s = dashCfg.sections[i];
     }
     if (!s) return false;
     if (!s.items) s.items = [];
@@ -624,7 +629,7 @@ function placePanel(id) {
 
 function unplacePanel(id) {
   dashCfg.sections.forEach(function (s) {
-    if (s.items) s.items = s.items.filter(function (x) { return x !== id; });
+    if (s.items) s.items = s.items.filter(function (x) { return (typeof x === 'string' ? x : x.id) !== id; });
   });
 }
 
@@ -668,9 +673,15 @@ function makeSlot(p) {
   return slot;
 }
 
-// itemKey is a section body child's config item id (block id or panel id).
+// itemKey is a section body child's config item id (block id or panel id),
+// with its optional per-item grid size read from data-size (blocks only;
+pin-slots carry size on the panel config itself).
 function itemKey(el) {
-  return el.hasAttribute('data-block') ? el.getAttribute('data-block') : el.getAttribute('data-pin-id');
+  if (el.hasAttribute('data-block')) {
+    var size = el.getAttribute('data-size') || '';
+    return { id: el.getAttribute('data-block'), size: size };
+  }
+  return { id: el.getAttribute('data-pin-id'), size: '' };
 }
 
 // sectionItemsIn lists a section body child's config item ids (block ids or
@@ -713,7 +724,9 @@ function renderPinned() {
     var body = bodies[s.id];
     if (!body) return;
     var nodes = [];
-    (s.items || []).forEach(function (id) {
+    (s.items || []).forEach(function (it) {
+      var id = typeof it === 'string' ? it : it.id;
+      var size = typeof it === 'string' ? '' : (it.size || '');
       var p = panelByID(id);
       if (p) {
         var list = slots[id] || (slots[id] = []);
@@ -723,7 +736,11 @@ function renderPinned() {
         nodes.push(list[k]);
         return;
       }
-      if (blocks[id]) nodes.push(blocks[id]);
+      if (blocks[id]) {
+        var b = blocks[id];
+        if (size) b.setAttribute('data-size', size); else b.removeAttribute('data-size');
+        nodes.push(b);
+      }
     });
     // Nested child bands share the body grid and render after the band's own
     // items. Compare and rebuild against the item nodes only, inserting them
@@ -829,16 +846,23 @@ function persistSectionsFromDOM() {
   var domIds = {}, inDom = {};
   domSecs.forEach(function (sec) {
     domIds[sec.getAttribute('data-section')] = true;
-    sectionItemsIn(sec).forEach(function (id) { inDom[id] = true; });
+    sectionItemsIn(sec).forEach(function (it) { inDom[it.id] = true; });
   });
   var secs = [];
   function emit(sec, parentID) {
     var inp = sec.querySelector('.sec-rename-input');
     var name = inp ? inp.value.trim() : (sec.getAttribute('data-name') || '');
-    var items = sectionItemsIn(sec);
+    var items = sectionItemsIn(sec).map(function (it) {
+      return it.size ? { id: it.id, size: it.size } : it.id;
+    });
     var prev = prevById[sec.getAttribute('data-section')];
     if (prev && prev.items) {
-      prev.items.forEach(function (id) { if (!inDom[id]) items.push(id); });
+      prev.items.forEach(function (it) {
+        var id = typeof it === 'string' ? it : it.id;
+        if (inDom[id]) return;
+        var size = typeof it === 'string' ? '' : (it.size || '');
+        items.push(size ? { id: id, size: size } : id);
+      });
     }
     var tfs = sec.querySelector('.sec-tf');
     var out = { id: sec.getAttribute('data-section'), name: name, items: items, timeframe: tfs ? tfs.value : '' };
@@ -915,6 +939,32 @@ function setPanelSize(sel) {
   persistDash();
 }
 
+// setBlockSize applies the chosen W×H span to a section block's DOM node;
+// persistSectionsFromDOM reads data-size back into the item's size field.
+function setBlockSize(sel) {
+  var block = sel.closest('.sec-block');
+  if (!block) return;
+  var cols = block.querySelector('.block-cols');
+  var rows = block.querySelector('.block-rows');
+  var size = cols && rows && cols.value && rows.value ? cols.value + 'x' + rows.value : '';
+  block.setAttribute('data-size', size || '');
+  persistDash();
+}
+
+// setCardSize records a per-card grid span for the metric rendered on a
+// card, persisted through card_sizes on the config PUT path.
+function setCardSize(sel) {
+  var card = sel.closest('[data-metric]');
+  if (!card) return;
+  var cols = card.querySelector('.card-cols');
+  var rows = card.querySelector('.card-rows');
+  var size = cols && rows && cols.value && rows.value ? cols.value + 'x' + rows.value : '';
+  var metric = card.getAttribute('data-metric');
+  if (!dashCfg.card_sizes) dashCfg.card_sizes = {};
+  if (size) dashCfg.card_sizes[metric] = size; else delete dashCfg.card_sizes[metric];
+  persistDash();
+}
+
 // unpinSlot removes the one placement the × sits on; only the last
 // placement's removal deletes the panel itself (the chart dies with its
 // last copy).
@@ -928,7 +978,7 @@ function unpinSlot(btn) {
     if (sec && x.id === sec.getAttribute('data-section')) s = x;
   });
   if (s && s.items) {
-    var i = s.items.indexOf(id);
+    var i = s.items.findIndex(function (x) { return (typeof x === 'string' ? x : x.id) === id; });
     if (i >= 0) s.items.splice(i, 1);
   }
   if (placementCount(id)) {
@@ -1287,9 +1337,13 @@ function cardinalityPanel(maxSeries) {
 // unavailable). A pause from before a reload is restored so it survives
 // refreshes.
 document.addEventListener('DOMContentLoaded', function () {
-  try { setEditMode(localStorage.getItem('golens.editmode') === '1'); } catch (e) { setEditMode(false); }
-  initSectionsUI();
-  sortCharts(); applyFilter(); initMetricsDnD(); loadDash(); renderPinned();
+  var isEmbed = document.body.dataset.embed === '1';
+  if (!isEmbed) {
+    try { setEditMode(localStorage.getItem('golens.editmode') === '1'); } catch (e) { setEditMode(false); }
+    initSectionsUI();
+    loadDash();
+  }
+  sortCharts(); applyFilter(); initMetricsDnD(); renderPinned();
   try {
     if (sessionStorage.getItem('golens.paused') === '1') {
       setPaused(true);

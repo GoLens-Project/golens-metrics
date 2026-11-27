@@ -1583,8 +1583,8 @@ func TestDashboardPresetSectionsRender(t *testing.T) {
 	cfg.RuntimeMetrics.Enabled = true // the runtime block renders content
 	r := newConfigRegistry(t, cfg)
 	r.PresetDashboardSections(
-		DashboardSection{ID: "ops", Name: "Ops", Items: []string{BlockInternals, BlockRuntimeHealth}},
-		DashboardSection{ID: "tail", Items: []string{BlockAllMetrics}},
+		DashboardSection{ID: "ops", Name: "Ops", Items: []DashboardSectionItem{{ID: BlockInternals}, {ID: BlockRuntimeHealth}}},
+		DashboardSection{ID: "tail", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
 	)
 	body := renderDashboard(t, r)
 
@@ -1956,7 +1956,7 @@ func TestSectionTreeLinksAndSettlesHidden(t *testing.T) {
 	views := buildSectionViews([]DashboardSection{
 		{ID: "orphan", Parent: "missing"}, // dangling parent: defensive root fallback
 		{ID: "holder"},                    // no own content, content nested below
-		{ID: "nested", Parent: "holder", Items: []string{BlockAllMetrics}},
+		{ID: "nested", Parent: "holder", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
 		{ID: "tip", Parent: "nested"}, // empty leaf under a content band
 	}, false, nil)
 	roots := sectionTree(views, nil)

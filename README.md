@@ -336,6 +336,37 @@ ui:
 
 Presets **seed once**: they shape the layout only while no document has been saved (a fresh start, or after `DELETE`). Once a document is saved — by the dashboard's first edit or any `PUT` — the saved document wins on every startup and presets never re-apply over it. `GET /metrics/config` always returns the effective section list (the saved one, or the preset-seeded one while unsaved), so clients see exactly what rendering uses.
 
+### Chart and block sizing
+
+Every chart and section block carries an optional grid span: width×height (`WxH`, e.g. `8x4`), width of 12 columns and height in row units. Both axes accept even steps 2–12 (`2x2` … `12x12`, default cell `4x4`). An unset axis keeps the chart's default span; half-picked pairs render the default.
+
+Sizing applies through paired col×row dropdowns — on pinned panels (pin-actions row), on section blocks (`.block-actions` row), in the add-chart modal, and per metric card in the All Metrics grid. The server vocabulary (`validPanelSizes`) is the single source of truth for the option lists, the PUT validator, and the renderer; no hardcoded size literals remain on any surface.
+
+Per-card sizing for the All Metrics grid lives as a flat `card_sizes` map on the dashboard config (`{"<metric>": "WxH"}`): cards belong to the metric, not the placement, so the map survives the same card appearing in any section. Unset metrics render the default cell; out-of-vocabulary entries are rejected.
+
+Legacy documents parse unchanged: bare-string section items and `sm|md|lg` panel sizes map exactly as before (`gridSize` behavior pinned by existing tests). Out-of-vocabulary sizes (`2x1`, `8x5`, `14x2`) are rejected by `validateDashboardSections`. No drag-resize mechanism exists; mobile (<768px) rendering is unchanged (spans drop, cards stack full-width).
+
+### Embedding
+
+Rendered dashboard units embed into foreign pages through a plain `<iframe>` — no host-page contract beyond one tag, no CDN, no shared CSS/JS namespace (frame isolation solves both directions for free).
+
+**Route:** `GET /metrics/embed/{kind}/{id}`, mounted by `MountUI` alongside the other dashboard routes under the same `wrap` (built-in basic auth only when `UI.Auth` is configured). `kind` ∈ `section` | `chart` | `block`; `id` is the section id, pinned-panel id, or `wellKnownBlocks` id respectively. Unknown kind or id → 404. The raw handler is exported as `EmbedHTTPHandler()` (nil when the UI is disabled) for bring-your-own middleware (JWT, sessions, OAuth, …). No new auth implementation exists; embeds are read-only (no edit bootstrap, no config writes).
+
+**Units:** sections embed their full subtree (nested children included, panels placed client-side); pinned panels embed as a single chart honoring the panel's saved chart type/size; well-known blocks (histogram, hooks, runtime-health, all-metrics, endpoint-latency, internals) synthesize a one-item band and flow through the identical filtered-tree render. An embedded section carries its `Timeframe` override exactly as on the dashboard.
+
+**Sizing:** col×row grid units (`WxH`), never pixels. The host sets the rendered pixel size via the plain `<iframe width height>` attributes. Per-block size overrides ride the filtered tree, so an embedded section renders the same spans as the dashboard.
+
+**Chrome:** bare — no topbar, no brand title, no timeframe selector, no edit controls — pure content filling the frame. The embed document references only `/metrics/static/` assets from its own origin.
+
+Example:
+```html
+<iframe src="http://golens:8080/metrics/embed/section/histogram" width="800" height="400"></iframe>
+<iframe src="http://golens:8080/metrics/embed/chart/p1" width="400" height="200"></iframe>
+<iframe src="http://golens:8080/metrics/embed/block/runtime-health" width="600" height="300"></iframe>
+```
+
+The embed page polls the existing `/metrics/data` and `/metrics/history` endpoints on `UI.PollInterval`, so an embedded chart stays alive and updating — the same renderer the dashboard itself uses, so an embed can never disagree with the dashboard about what a chart looks like.
+
 ### Production export (OTLP)
 
 Point any OTLP/HTTP receiver (OTel Collector, Grafana Alloy, etc.) at GoLens. GoLens **pushes** batches on a configurable interval (default 10s) and on graceful shutdown:

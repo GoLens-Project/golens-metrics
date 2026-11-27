@@ -6,8 +6,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Well-known fixed-block ids placeable in DashboardSection.Items. A block
@@ -59,6 +62,12 @@ type DashboardConfig struct {
 	// render order. Absent (or empty) Sections renders the built-in default
 	// layout, so pre-sections documents are unchanged.
 	Sections []DashboardSection `json:"sections,omitempty"`
+	// CardSizes maps a metric name to its per-card grid span ("WxH", e.g.
+	// "8x4"). Cards belong to the metric, not the placement, so the map
+	// survives the same card appearing in any section. Unset metrics render
+	// the default cell; out-of-vocabulary values are rejected by the PUT
+	// validator.
+	CardSizes map[string]string `json:"card_sizes,omitempty"`
 }
 
 // DashboardSection is one horizontal band of the dashboard. Items are panel
@@ -70,14 +79,78 @@ type DashboardConfig struct {
 // band. The list itself stays flat: every section is still addressed,
 // validated, and persisted by its single id.
 type DashboardSection struct {
-	ID     string   `json:"id"`
-	Name   string   `json:"name,omitempty"`
-	Items  []string `json:"items,omitempty"`
-	Parent string   `json:"parent,omitempty"`
+	ID     string               `json:"id"`
+	Name   string               `json:"name,omitempty"`
+	Items  []DashboardSectionItem `json:"items,omitempty"`
+	Parent string               `json:"parent,omitempty"`
 	// Timeframe overrides the global chart window for the charts in this
 	// band; nested bands inherit the nearest ancestor's override. Empty =
 	// follow the global value.
 	Timeframe string `json:"timeframe,omitempty"`
+}
+
+// DashboardSectionItem is one entry of a section band's Items list: either a
+// well-known block id or a pinned-panel id, with an optional per-item
+// grid span (WxH). The bare string form ("histogram", "p1") parses unchanged
+// for back-compat with documents saved before per-item sizing existed; the
+// object form ({"id": "...", "size": "WxH"}) sets the span explicitly.
+// Size is validated against the chart-grid vocabulary on PUT; unset means
+// the chart's default span.
+type DashboardSectionItem struct {
+	ID    string `json:"id"`
+	Size  string `json:"size,omitempty"`
+}
+
+// UnmarshalJSON accepts both the legacy bare-string form and the object
+// form, so old documents and YAML presets keep parsing unchanged.
+func (i *DashboardSectionItem) UnmarshalJSON(data []byte) error {
+	// Try bare string first.
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		i.ID = s
+		return nil
+	}
+	var obj struct {
+		ID   string `json:"id"`
+		Size string `json:"size,omitempty"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	i.ID = obj.ID
+	i.Size = obj.Size
+	return nil
+}
+
+// MarshalJSON emits the object form when a size is set, the bare string
+// otherwise — keeping the wire surface stable for unset items.
+func (i DashboardSectionItem) MarshalJSON() ([]byte, error) {
+	if i.Size == "" {
+		return json.Marshal(i.ID)
+	}
+	return json.Marshal(struct {
+		ID   string `json:"id"`
+		Size string `json:"size,omitempty"`
+	}{i.ID, i.Size})
+}
+
+// UnmarshalYAML accepts both the legacy bare-string form ("- all-metrics")
+// and the object form ("- {id: histogram, size: 12x8}").
+func (i *DashboardSectionItem) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		i.ID = value.Value
+		return nil
+	}
+	var obj struct {
+		ID   string `yaml:"id"`
+		Size string `yaml:"size,omitempty"`
+	}
+	if err := value.Decode(&obj); err != nil {
+		return err
+	}
+	i.ID = obj.ID
+	i.Size = obj.Size
+	return nil
 }
 
 // DashboardPanel is one pinned dashboard panel. ChartType and Size are the
@@ -102,12 +175,14 @@ type DashboardPanel struct {
 var (
 	validPanelChartTypes = map[string]bool{"": true, "line": true, "bars": true, "gauge": true, "big-number": true}
 	// validPanelSizes is the canonical panel-size vocabulary: the stepped
-	// width×height chart-grid spans. The legacy sm/md/lg presets are accepted
-	// at the edges (PUT, load) and mapped by gridSize, never stored.
+	// width×height chart-grid spans accepted on both axes. Even steps
+	// 2–12 on each axis, offered as paired col×row dropdowns; the legacy
+	// sm/md/lg presets are accepted at the edges (PUT, load) and mapped by
+	// gridSize, never stored.
 	validPanelSizes = func() map[string]bool {
 		m := map[string]bool{}
-		for _, w := range []int{4, 6, 8, 10, 12} {
-			for _, h := range []int{2, 4, 6} {
+		for _, w := range []int{2, 4, 6, 8, 10, 12} {
+			for _, h := range []int{2, 4, 6, 8, 10, 12} {
 				m[strconv.Itoa(w)+"x"+strconv.Itoa(h)] = true
 			}
 		}
@@ -115,6 +190,30 @@ var (
 	}()
 	validHTTPCardViews = map[string]bool{"": true, httpViewBreakdown: true, httpViewTotals: true}
 )
+
+// sizeVocabList returns the vocabulary as a sorted, human-readable list
+// for error messages.
+func sizeVocabList() string {
+	out := make([]string, 0, len(validPanelSizes))
+	for s := range validPanelSizes {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ", ")
+}
+
+// panelWidths / panelHeights return the canonical axis values as string
+// slices, for rendering the size dropdowns from a single source of truth.
+func panelWidths() []string { return panelAxis([]int{2, 4, 6, 8, 10, 12}) }
+func panelHeights() []string { return panelAxis([]int{2, 4, 6, 8, 10, 12}) }
+
+func panelAxis(vals []int) []string {
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		out = append(out, strconv.Itoa(v))
+	}
+	return out
+}
 
 // gridSize maps a persisted panel size onto the canonical chart-grid
 // vocabulary: width×height spans pass through, the legacy single-axis
@@ -171,13 +270,13 @@ func defaultDashboardConfig() *DashboardConfig {
 // wraps one fixed block.
 func defaultDashboardSections() []DashboardSection {
 	return []DashboardSection{
-		{ID: BlockRuntimeHealth, Name: "Runtime Health", Items: []string{BlockRuntimeHealth}},
-		{ID: BlockHistogram, Name: "Histogram Time-Series", Items: []string{BlockHistogram}},
-		{ID: BlockHooks, Name: "Hooks", Items: []string{BlockHooks}},
+		{ID: BlockRuntimeHealth, Name: "Runtime Health", Items: []DashboardSectionItem{{ID: BlockRuntimeHealth}}},
+		{ID: BlockHistogram, Name: "Histogram Time-Series", Items: []DashboardSectionItem{{ID: BlockHistogram}}},
+		{ID: BlockHooks, Name: "Hooks", Items: []DashboardSectionItem{{ID: BlockHooks}}},
 		{ID: "my-charts", Name: "My Charts"},
-		{ID: BlockAllMetrics, Name: "All Metrics", Items: []string{BlockAllMetrics}},
-		{ID: BlockEndpoints, Name: "Endpoint Latency", Items: []string{BlockEndpoints}},
-		{ID: BlockInternals, Name: "Internals", Items: []string{BlockInternals}},
+		{ID: BlockAllMetrics, Name: "All Metrics", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
+		{ID: BlockEndpoints, Name: "Endpoint Latency", Items: []DashboardSectionItem{{ID: BlockEndpoints}}},
+		{ID: BlockInternals, Name: "Internals", Items: []DashboardSectionItem{{ID: BlockInternals}}},
 	}
 }
 
@@ -227,23 +326,27 @@ func validateDashboardSections(sections []DashboardSection, panels []DashboardPa
 		seenSection[s.ID] = true
 		seenPanel := make(map[string]bool, len(s.Items))
 		for _, item := range s.Items {
-			if item == "" {
+			id := item.ID
+			if id == "" {
 				return fmt.Errorf("section %q has an empty item", s.ID)
 			}
-			if wellKnownBlocks[item] {
-				if seenBlock[item] {
-					return fmt.Errorf("block %q appears in more than one place", item)
+			if item.Size != "" && !validPanelSizes[item.Size] {
+				return fmt.Errorf("section %q item %q has an out-of-vocabulary size %q (allowed: %s)", s.ID, id, item.Size, sizeVocabList())
+			}
+			if wellKnownBlocks[id] {
+				if seenBlock[id] {
+					return fmt.Errorf("block %q appears in more than one place", id)
 				}
-				seenBlock[item] = true
+				seenBlock[id] = true
 				continue
 			}
-			if !panelIDs[item] {
-				return fmt.Errorf("section %q references unknown panel %q", s.ID, item)
+			if !panelIDs[id] {
+				return fmt.Errorf("section %q references unknown panel %q", s.ID, id)
 			}
-			if seenPanel[item] {
-				return fmt.Errorf("panel %q appears twice in section %q", item, s.ID)
+			if seenPanel[id] {
+				return fmt.Errorf("panel %q appears twice in section %q", id, s.ID)
 			}
-			seenPanel[item] = true
+			seenPanel[id] = true
 		}
 	}
 	// Parent-pointer integrity, after all ids are collected (a parent may be
@@ -546,7 +649,7 @@ func (r *Registry) dashboardConfigHandler() http.HandlerFunc {
 				// presets are read, never written.
 				s, ok := gridSize(p.Size)
 				if !ok {
-					writeJSONError(w, "panel size must be a width×height span (width 4,6,8,10,12; height 2,4,6 — e.g. 8x4) or a legacy preset (sm, md, lg)", http.StatusBadRequest)
+					writeJSONError(w, "panel size must be a width×height span (width 2-12 even; height 2-12 even — e.g. 8x4) or a legacy preset (sm, md, lg)", http.StatusBadRequest)
 					return
 				}
 				p.Size = s
@@ -562,6 +665,12 @@ func (r *Registry) dashboardConfigHandler() http.HandlerFunc {
 			for _, s := range d.Sections {
 				if !validTimeframes[s.Timeframe] {
 					writeJSONError(w, "section timeframe must be a preset (5m,30m,1h,4h,12h,24h,1w), custom, or empty", http.StatusBadRequest)
+					return
+				}
+			}
+			for metric, size := range d.CardSizes {
+				if size != "" && !validPanelSizes[size] {
+					writeJSONError(w, "card_sizes["+metric+"] must be a width×height span (width 2-12 even; height 2-12 even — e.g. 8x4) or empty", http.StatusBadRequest)
 					return
 				}
 			}

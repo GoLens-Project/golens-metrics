@@ -151,7 +151,7 @@ func TestGridSizeMapsSpansAndLegacyPresets(t *testing.T) {
 		{"lg", "12x4", true},
 		{"xxl", "", false},  // legacy test's unknown value
 		{"13x2", "", false}, // width outside the 12-column grid
-		{"8x8", "", false},  // height outside the 2/4/6 rows
+		{"8x8", "8x8", true}, // both axes in the expanded 2..12 vocabulary
 		{"8X4", "", false},  // uppercase separator is not vocabulary
 		{"8", "", false},    // height missing
 		{"x4", "", false},   // width missing
@@ -432,6 +432,14 @@ func sectionIDs(d DashboardConfig) []string {
 	return ids
 }
 
+func itemIDs(items []DashboardSectionItem) []string {
+	ids := make([]string, 0, len(items))
+	for i := range items {
+		ids = append(ids, items[i].ID)
+	}
+	return ids
+}
+
 func defaultSectionIDs() []string {
 	def := defaultDashboardSections()
 	ids := make([]string, 0, len(def))
@@ -515,7 +523,7 @@ func TestDashboardConfigPutSectionsRoundTrip(t *testing.T) {
 		t.Fatalf("echoed sections = %+v, want 2", saved.Sections)
 	}
 	if saved.Sections[0].ID != "main" || saved.Sections[0].Name != "" ||
-		saved.Sections[0].Items[0] != "all-metrics" || saved.Sections[0].Items[1] != "p1" {
+		saved.Sections[0].Items[0].ID != "all-metrics" || saved.Sections[0].Items[1].ID != "p1" {
 		t.Errorf("section main = %+v", saved.Sections[0])
 	}
 	if saved.Sections[1].ID != "spare" || len(saved.Sections[1].Items) != 0 {
@@ -546,14 +554,14 @@ func TestDashboardConfigPutPanelCopiesRoundTrip(t *testing.T) {
 	}
 	saved := decodeConfig(t, rec)
 	if len(saved.Sections) != 2 ||
-		!sameStrings(saved.Sections[0].Items, []string{"p1"}) ||
-		!sameStrings(saved.Sections[1].Items, []string{"p1"}) {
+		!sameStrings(itemIDs(saved.Sections[0].Items), []string{"p1"}) ||
+		!sameStrings(itemIDs(saved.Sections[1].Items), []string{"p1"}) {
 		t.Fatalf("echoed sections = %+v, want p1 in both bands", saved.Sections)
 	}
 
 	got := getDashboardConfig(t, r)
 	for _, s := range got.Sections {
-		if !sameStrings(s.Items, []string{"p1"}) {
+		if !sameStrings(itemIDs(s.Items), []string{"p1"}) {
 			t.Errorf("GET section %s items = %v, want [p1]", s.ID, s.Items)
 		}
 	}
@@ -677,8 +685,8 @@ func TestDashboardSectionsSeedHealsTimeframes(t *testing.T) {
 	t.Run("go preset", func(t *testing.T) {
 		r := newConfigRegistry(t, DefaultConfig())
 		r.PresetDashboardSections(
-			DashboardSection{ID: "a", Items: []string{BlockAllMetrics}, Timeframe: "fortnight"},
-			DashboardSection{ID: "b", Items: []string{BlockInternals}, Timeframe: "5m"},
+			DashboardSection{ID: "a", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}, Timeframe: "fortnight"},
+			DashboardSection{ID: "b", Items: []DashboardSectionItem{{ID: BlockInternals}}, Timeframe: "5m"},
 		)
 		byID := map[string]DashboardSection{}
 		for _, s := range getDashboardConfig(t, r).Sections {
@@ -692,7 +700,7 @@ func TestDashboardSectionsSeedHealsTimeframes(t *testing.T) {
 		}
 	})
 	t.Run("yaml preset", func(t *testing.T) {
-		yamlPreset := []DashboardSection{{ID: "y", Items: []string{BlockInternals}, Timeframe: "fortnight"}}
+		yamlPreset := []DashboardSection{{ID: "y", Items: []DashboardSectionItem{{ID: BlockInternals}}, Timeframe: "fortnight"}}
 		cfg := DefaultConfig()
 		cfg.UI.DashboardSections = yamlPreset
 		r := newConfigRegistry(t, cfg)
@@ -709,8 +717,8 @@ func TestDashboardSectionsSeedHealsTimeframes(t *testing.T) {
 // built-in default. An invalid preset is skipped whole (never half-applied)
 // and falls through to the next surface.
 func TestDashboardSectionsSeedPriority(t *testing.T) {
-	goPreset := []DashboardSection{{ID: "from-go", Name: "Go", Items: []string{BlockAllMetrics}}}
-	yamlPreset := []DashboardSection{{ID: "from-yaml", Name: "YAML", Items: []string{BlockInternals}}}
+	goPreset := []DashboardSection{{ID: "from-go", Name: "Go", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}}}
+	yamlPreset := []DashboardSection{{ID: "from-yaml", Name: "YAML", Items: []DashboardSectionItem{{ID: BlockInternals}}}}
 	dupPreset := []DashboardSection{{ID: "x"}, {ID: "x"}}
 
 	t.Run("go preset", func(t *testing.T) {
@@ -765,7 +773,7 @@ func TestDashboardSectionsSeedPriority(t *testing.T) {
 // seeds again.
 func TestDashboardSectionsSeedOnce(t *testing.T) {
 	r := newConfigRegistry(t, DefaultConfig())
-	r.PresetDashboardSections(DashboardSection{ID: "preset", Items: []string{BlockAllMetrics}})
+	r.PresetDashboardSections(DashboardSection{ID: "preset", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}})
 	h := r.dashboardConfigHandler()
 
 	if ids := sectionIDs(getDashboardConfig(t, r)); !sameStrings(ids, []string{"preset"}) {
