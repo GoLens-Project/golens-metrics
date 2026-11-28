@@ -111,8 +111,8 @@ func TestLoadConfigDashboardSections(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	want := []DashboardSection{
-		{ID: "overview", Name: "Overview", Items: []string{"runtime-health", "endpoint-latency"}},
-		{ID: "tail", Items: []string{"internals"}},
+		{ID: "overview", Name: "Overview", Items: []DashboardSectionItem{{ID: "runtime-health"}, {ID: "endpoint-latency"}}},
+		{ID: "tail", Items: []DashboardSectionItem{{ID: "internals"}}},
 	}
 	if !reflect.DeepEqual(c.UI.DashboardSections, want) {
 		t.Errorf("dashboard_sections = %+v, want %+v", c.UI.DashboardSections, want)

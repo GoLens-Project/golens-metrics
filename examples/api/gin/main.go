@@ -63,6 +63,54 @@ func main() {
 	}
 	defer registry.Close()
 
+	r := newEngine(registry)
+
+	// Wrap the whole Gin engine with the GoLens RED middleware. This is the
+	// single entry point that records request count, errors, and duration.
+	srv := &http.Server{Addr: ":8080", Handler: registry.Middleware(r)}
+	go func() {
+		log.Println("GoLens (gin) listening on :8080 (dashboard at /metrics)")
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+// newEngine builds the Gin engine: the GoLens dashboard plus the demo
+// application routes. The dashboard is served in full via MountUI on a plain
+// net/http mux, registered as Gin's NoRoute fallback: Gin's own routes match
+// first, and everything unmatched (/metrics/*, /favicon.ico) falls through to
+// the mux, which serves it or 404s it. Routes added to MountUI in the future
+// reach this example without further changes.
+func newEngine(registry *golens.Registry) *gin.Engine {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+
+	mux := http.NewServeMux()
+	registry.MountUI(mux)
+	// Gin pre-sets the response status to 404 before running NoRoute handlers
+	// (serveError in gin's router); reset it so handlers that stream their body
+	// without an explicit WriteHeader don't inherit it. Explicit statuses,
+	// including the mux's own 404 for unknown paths, still win.
+	r.NoRoute(func(c *gin.Context) {
+		c.Status(http.StatusOK)
+		mux.ServeHTTP(c.Writer, c.Request)
+	})
+
+	r.GET("/", func(c *gin.Context) {
+		time.Sleep(5 * time.Millisecond) // simulate work
+		if c.Query("fail") == "1" {
+			c.String(http.StatusInternalServerError, "boom")
+			return
+		}
+		c.String(http.StatusOK, "hello from gin\n")
+	})
+
 	// Custom domain metric via the fluent hook API. The returned middleware is
 	// a standard http.Handler wrapper; we mount it on the Gin route by handing
 	// the request off to a small http.HandlerFunc that calls back into Gin.
@@ -73,31 +121,6 @@ func main() {
 		Extract(func(req *http.Request) (float64, []golens.Label) {
 			return 1, []golens.Label{{Name: "sku", Value: req.URL.Query().Get("sku")}}
 		})
-
-	gin.SetMode(gin.ReleaseMode)
-	r := gin.New()
-
-	// Mount the GoLens dashboard at /metrics on Gin's router. The UI handlers
-	// are plain net/http handlers; wrap them so Gin dispatches to them.
-	mountHTTPHandler(r, "/metrics", registry.MetricsHTTPHandler())
-	mountHTTPHandler(r, "/metrics/data", registry.MetricsDataHTTPHandler())
-	mountHTTPHandler(r, "/metrics/endpoints", registry.EndpointsHTTPHandler())
-	mountHTTPHandler(r, "/metrics/cardinality", registry.CardinalityHTTPHandler())
-	mountHTTPHandler(r, "/metrics/history", registry.HistoryHTTPHandler())
-	mountHTTPHandler(r, "/metrics/alerts", registry.AlertsPageHTTPHandler())
-	mountHTTPHandler(r, "/metrics/alerts/rules", registry.AlertRulesHTTPHandler())
-	mountHTTPHandler(r, "/metrics/alerts/rules/", registry.AlertRulesDeleteHTTPHandler())
-	mountHTTPHandler(r, "/metrics/alerts/log", registry.AlertLogHTTPHandler())
-	mountHTTPHandler(r, "/metrics/alerts/templates", registry.AlertTemplatesHTTPHandler())
-
-	r.GET("/", func(c *gin.Context) {
-		time.Sleep(5 * time.Millisecond) // simulate work
-		if c.Query("fail") == "1" {
-			c.String(http.StatusInternalServerError, "boom")
-			return
-		}
-		c.String(http.StatusOK, "hello from gin\n")
-	})
 
 	// Apply the fluent-hook middleware to a single route. orderTracker returns a
 	// standard func(http.Handler) http.Handler; wrap the final handler with
@@ -267,28 +290,5 @@ func main() {
 		w.Write([]byte("tenant request tracked: " + tenant + "\n"))
 	}))))
 
-	// Wrap the whole Gin engine with the GoLens RED middleware. This is the
-	// single entry point that records request count, errors, and duration.
-	srv := &http.Server{Addr: ":8080", Handler: registry.Middleware(r)}
-	go func() {
-		log.Println("GoLens (gin) listening on :8080 (dashboard at /metrics)")
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("listen: %v", err)
-		}
-	}()
-
-	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
-}
-
-// mountHTTPHandler registers a net/http handler on a Gin route. The dashboard
-// is a single page at /metrics that polls /metrics/data; no wildcard sub-paths
-// are needed (and registering /metrics/*path would collide with /metrics/data).
-func mountHTTPHandler(r *gin.Engine, path string, h http.Handler) {
-	if h == nil {
-		return
-	}
-	r.Any(path, gin.WrapH(h))
+	return r
 }

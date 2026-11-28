@@ -19,7 +19,7 @@
 //
 // Run:
 //
-//	GOLENS_API_TOKEN=s3cret go run examples/api-auth-gin/main.go
+//	GOLENS_API_TOKEN=s3cret go run ./examples/api/token-authed-gin
 //
 // Then:
 //
@@ -95,31 +95,7 @@ func main() {
 		log.Printf("warning: GOLENS_API_TOKEN not set; generated ephemeral token: %s", token)
 	}
 
-	gin.SetMode(gin.ReleaseMode)
-	r := gin.New()
-
-	// Public application route.
-	r.GET("/", func(c *gin.Context) {
-		time.Sleep(5 * time.Millisecond)
-		c.String(http.StatusOK, "hello from api-auth-gin\n")
-	})
-
-	// Protected /metrics group: raw GoLens handlers behind the API-token guard.
-	auth := apiTokenAuth(token)
-	metrics := r.Group("/metrics", auth)
-	{
-		metrics.GET("", gin.WrapF(registry.DashboardHandler))
-		metrics.GET("/data", gin.WrapF(registry.DataHandler))
-		metrics.GET("/endpoints", gin.WrapH(registry.EndpointsHTTPHandler()))
-		metrics.GET("/history", gin.WrapH(registry.HistoryHTTPHandler()))
-		// Alert subsystem.
-		metrics.GET("/alerts", gin.WrapH(registry.AlertsPageHTTPHandler()))
-		metrics.GET("/alerts/rules", gin.WrapH(registry.AlertRulesHTTPHandler()))
-		metrics.POST("/alerts/rules", gin.WrapH(registry.AlertRulesHTTPHandler()))
-		metrics.DELETE("/alerts/rules/:id", gin.WrapH(registry.AlertRulesDeleteHTTPHandler()))
-		metrics.GET("/alerts/log", gin.WrapH(registry.AlertLogHTTPHandler()))
-		metrics.GET("/alerts/templates", gin.WrapH(registry.AlertTemplatesHTTPHandler()))
-	}
+	r := newEngine(registry, apiTokenAuth(token))
 
 	srv := &http.Server{Addr: ":8080", Handler: registry.Middleware(r)}
 	go func() {
@@ -133,6 +109,40 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+// newEngine builds the Gin engine: the public application route plus the
+// /metrics group behind the supplied auth middleware. The bare dashboard path
+// is served directly, and every sub-path (static assets, config, hooks, data,
+// alerts, ...) falls through to the full MountUI mount on a plain net/http mux
+// — the catch-all keeps the same auth middleware in front of all of it,
+// including routes GoLens adds to MountUI later.
+func newEngine(registry *golens.Registry, auth gin.HandlerFunc) *gin.Engine {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+
+	// Public application route.
+	r.GET("/", func(c *gin.Context) {
+		time.Sleep(5 * time.Millisecond)
+		c.String(http.StatusOK, "hello from api-auth-gin\n")
+	})
+
+	// Protected /metrics group: GoLens dashboard behind the API-token guard.
+	mux := http.NewServeMux()
+	registry.MountUI(mux)
+
+	metrics := r.Group("/metrics", auth)
+	{
+		metrics.GET("", gin.WrapF(registry.DashboardHandler))
+		// Everything else (static assets, config, hooks, data, alerts, ...)
+		// comes from the full MountUI mount.
+		metrics.Any("/*path", gin.WrapH(mux))
+	}
+	// The favicon sits outside the /metrics subtree the catch-all covers, so
+	// it needs its own route — same mux, same auth.
+	r.GET("/favicon.ico", auth, gin.WrapH(mux))
+
+	return r
 }
 
 // apiTokenAuth returns a Gin middleware that enforces the API token. It accepts
