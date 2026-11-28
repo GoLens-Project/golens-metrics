@@ -1204,12 +1204,15 @@ const dashboardSrc = `<!DOCTYPE html>
     <span class="sec-rule"></span>
     <svg class="sec-chev" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M14.77 12.79a.75.75 0 01-1.06-.02L10 8.832 6.29 12.77a.75.75 0 11-1.08-1.04l4.25-4.5a.75.75 0 011.08 0l4.25 4.5a.75.75 0 01.02 1.06z" clip-rule="evenodd"/></svg>
   </div>
+  {{if not $.Data.Embed}}
   <div class="sec-rename edit-only">
     <input type="text" class="input sec-rename-input" placeholder="section name (optional)" value="{{.Name}}" maxlength="200" aria-label="Section name" onchange="renameSection(this)">
   </div>
+  {{end}}
   <div class="sec-body">
     {{range .Items}}
     <div class="sec-block{{if .Size}} card-{{.Size}}{{end}}" data-block="{{.ID}}" draggable="true">
+      {{if not $.Data.Embed}}
       <span class="block-actions edit-only">
         <button type="button" class="move-btn" title="move earlier" aria-label="Move {{.ID}} earlier" onclick="moveSectionItem(this,-1)">&larr;</button>
         <button type="button" class="move-btn" title="move later" aria-label="Move {{.ID}} later" onclick="moveSectionItem(this,1)">&rarr;</button>
@@ -1222,6 +1225,7 @@ const dashboardSrc = `<!DOCTYPE html>
           <option value="">h</option>
           {{range $.Data.PanelRows}}<option value="{{.}}">{{.}}</option>{{end}}
         </select>
+      {{end}}
       </span>
       {{if eq .ID "runtime-health"}}{{template "block-runtime" $.Data}}
       {{else if eq .ID "histogram"}}{{template "block-histogram" $.Data}}

@@ -295,3 +295,79 @@ func TestEmbedHTTPHandlerServesWhenMountedDirectly(t *testing.T) {
 		t.Error("directly mounted embed still renders the topbar")
 	}
 }
+
+func TestEmbedChartHonorsChartType(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	r.Register("latency", HistogramType, "request latency", nil, nil, 0, 0)
+	r.Record("latency", 0.1)
+	r.Record("latency", 0.5)
+	r.Record("latency", 1.0)
+
+	doc := `{"version":1,"panels":[{"id":"p1","metric":"latency","chart_type":"line"}],"order":{}}`
+	if rec := configRequest(r.dashboardConfigHandler(), http.MethodPut, doc); rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d, body %s", rec.Code, rec.Body.String())
+	}
+
+	rec := startAndServeEmbed(t, r, "chart", "p1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("embed chart status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+
+	// The panel's saved chart_type override renders as a line canvas...
+	if !strings.Contains(body, `<canvas class="chart-canvas"`) {
+		t.Error("line chart type did not render a line canvas")
+	}
+	// ...not the default bars chart the histogram metric would otherwise draw.
+	if strings.Contains(body, `<div class="bar-chart"`) {
+		t.Error("bars chart rendered despite chart_type=line")
+	}
+}
+
+func TestEmbedWrapsBasicAuth(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.UI.Auth.Username = "admin"
+	cfg.UI.Auth.Password = "s3cret"
+	r := newConfigRegistry(t, cfg)
+
+	mux := http.NewServeMux()
+	r.MountUI(mux)
+
+	// No credentials → 401.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics/embed/block/internals", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("embed without auth status = %d, want 401", rec.Code)
+	}
+
+	// Valid credentials → 200 and the embed renders.
+	req := httptest.NewRequest("GET", "/metrics/embed/block/internals", nil)
+	req.SetBasicAuth("admin", "s3cret")
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req)
+	if rec2.Code != http.StatusOK {
+		t.Errorf("embed with auth status = %d, want 200, body %s", rec2.Code, rec2.Body.String())
+	}
+	if !strings.Contains(rec2.Body.String(), `data-block="internals"`) {
+		t.Error("authenticated embed missing its block band")
+	}
+}
+
+func TestEmbedSectionHonorsBlockSize(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	r.PresetDashboardSections(
+		DashboardSection{ID: "main", Items: []DashboardSectionItem{{ID: BlockHistogram, Size: "12x8"}}},
+	)
+	rec := startAndServeEmbed(t, r, "section", "main")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("embed section status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+
+	if !strings.Contains(body, `data-block="histogram"`) {
+		t.Error("embed section missing its block")
+	}
+	if !strings.Contains(body, `card-12x8`) {
+		t.Error("per-item block size not applied to the embedded block")
+	}
+}

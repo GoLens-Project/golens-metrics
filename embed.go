@@ -3,6 +3,7 @@ package golens
 import (
 	"bytes"
 	"net/http"
+	"strings"
 )
 
 // embedHandler serves a minimal, self-bootstrapping embed document for a
@@ -14,6 +15,13 @@ func (r *Registry) embedHandler() http.HandlerFunc {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		kind := req.PathValue("kind")
 		id := req.PathValue("id")
+
+		// MountUI registers with placeholders ({kind}/{id}), but a direct
+		// mount of EmbedHTTPHandler() on a literal path has no path values;
+		// fall back to extracting kind/id from the URL path so both work.
+		if kind == "" || id == "" {
+			kind, id = embedKindIDFromPath(req.URL.Path)
+		}
 
 		var secs []DashboardSection
 		var snaps []MetricSnapshot
@@ -33,12 +41,12 @@ func (r *Registry) embedHandler() http.HandlerFunc {
 			r.dashMu.Lock()
 			d := r.dash
 			p := r.findPanelByID(d, id)
-			opts = r.cardOptions()
 			r.dashMu.Unlock()
 			if p == nil {
 				http.NotFound(w, req)
 				return
 			}
+			opts = r.cardOptions()
 			// Render the panel's metric as the all-metrics card so its saved
 			// chart type / size overrides apply. The all-metrics block renders
 			// exactly this card because snaps is narrowed to this metric.
@@ -78,6 +86,17 @@ func (r *Registry) embedHandler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(buf.Bytes())
 	})
+}
+
+// embedKindIDFromPath extracts kind and id from a literal-path embed URL
+// such as /metrics/embed/section/s, where no route placeholders exist.
+func embedKindIDFromPath(p string) (string, string) {
+	p = strings.TrimPrefix(p, "/metrics/embed/")
+	parts := strings.SplitN(p, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", ""
+	}
+	return parts[0], parts[1]
 }
 
 // filterSectionSubtree returns the section with the given id and all of its
