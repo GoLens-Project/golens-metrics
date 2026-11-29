@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestHandlerMountsUIAndMiddleware(t *testing.T) {
@@ -47,4 +48,28 @@ func TestVersionConstant(t *testing.T) {
 	if Version == "" {
 		t.Error("Version not set")
 	}
+}
+
+// Handler must start the background loop so recorded metrics are not dropped.
+// Moved to the root package because Handler is a root-package public symbol;
+// uses only the public Snapshot API (waitForDrain reads the unexported queue
+// and must stay in internal/golens).
+func TestHandlerStartsRegistry(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(200) })
+	r, h := Handler(DefaultConfig(), inner)
+	defer r.Close()
+
+	// Drive a few requests; without Start the queue would saturate and drop.
+	for i := 0; i < 50; i++ {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if s, _ := r.Snapshot("http_requests_total"); s.Value == 50 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Errorf("Handler did not start loop; requests_total != 50")
 }
