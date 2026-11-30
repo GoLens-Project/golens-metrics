@@ -58,7 +58,8 @@ tidy-check:
 ## mutate-go: run golens-mutant + gremlins over the Go module (deliberate act, not a per-PR gate;
 ## fails below the mutation thresholds — gremlins exit 10 efficacy / exit 11 mcover — see mutant-go.yaml)
 mutate-go:
-	mutant --config mutant-go.yaml
+	command -v gremlins >/dev/null 2>&1 || { echo "gremlins not installed; install: go install github.com/go-gremlins/gremlins/cmd/gremlins@latest"; exit 1; }
+	mutant --exempt '.work/**' --config mutant-go.yaml
 
 ## mutate-js: run golens-mutant + StrykerJS over the hand-written dashboard scripts
 ## (dormant until testing-toolchain.md lands: needs package.json and the node:test suites;

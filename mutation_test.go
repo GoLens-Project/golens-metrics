@@ -1,13 +1,24 @@
 package golens
 
-// Tests for the golens-mutant wiring (task 20261127-2119-mutant-mutation-testing.md,
-// branch issue-mutations): mutant-go.yaml, mutant-js.yaml, stryker.conf.json, the
-// Makefile mutate targets, and the .gitignore artifact entries. The brief's
-// acceptance criteria are explicitly "grep-checkable ... in-sandbox"; these tests
-// are those checks in executable form, so they run with `go test ./...` in every
-// sandbox instead of relying on a reviewer's grep. The host-only items — a real
-// `mutant --dry-run` plan and live gremlins/Stryker runs — are maintainer-owned
-// per the brief's round constraints and are deliberately not faked here.
+// Tests for the golens-mutant wiring (tasks 20261127-2119-mutant-mutation-testing.md
+// and 20261130-0650-mutation-real-runs.md, branch issue-real-mutation-run): mutant-go.yaml,
+// mutant-js.yaml, stryker.conf.json, the Makefile mutate targets, and the .gitignore
+// artifact entries. The briefs' acceptance criteria are explicitly "grep-checkable ...
+// in-sandbox"; these tests are those checks in executable form, so they run with
+// `go test ./...` in every sandbox instead of relying on a reviewer's grep. The
+// host-only items — a real `mutant --dry-run` plan and live gremlins/Stryker runs —
+// are maintainer-owned per the briefs' round constraints and are deliberately not
+// faked here.
+//
+// The 20261130-0650 round made the runs real: the local mirror's Tests field models
+// mutant 0.3.2's []config.TestMapping — an ordered, first-match-wins list of
+// {pattern, tests} structs where pattern globs the package-relative file path and
+// tests is the selector list substituted for {tests} — both configs' by_exit_code
+// maps pin the engine-as-command semantics (engine exit 0 → killed; threshold-fail
+// exits → survived; 127 → error), and the Makefile's mutate-go target carries a
+// gremlins preflight plus the package-level `mutant --exempt '.work/**'` guard, so
+// a missing engine can never masquerade as a mutation result and mutant's own
+// workspace cache is never discovered as a target.
 //
 // Contracts pinned, by ruling:
 //   - Q-C1=A: one whole-module gremlins work unit; file_patterns pin the single
@@ -19,9 +30,18 @@ package golens
 //     never invoke mutant.
 //   - Threshold ruling: gremlins efficacy 80 (exit 10), mcover 80 (exit 11),
 //     Stryker break 80 (exit 1) — the same value across all code, Go and JS.
+//   - Exit-code ruling (20261130-0650): both engines classify engine-as-command,
+//     so exit 0 means the tests killed the mutants (killed — the good outcome) and
+//     a threshold failure means real survivors (survived). Only 0, the threshold
+//     exits, and 127 are mapped: mutant's residual default for any other nonzero
+//     exit is "killed", an upstream defect recorded in backlog/bugs/bug-index.md
+//     (golens-mutant-unmapped-exit-defaults-to-killed) — these tests therefore pin
+//     the exact maps, so a future mutant version silently re-defaulting an exit
+//     code cannot pass unnoticed.
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,7 +52,7 @@ import (
 )
 
 // Local mirrors of golens-mutant's YAML config keys (the literal surface
-// verified in the brief's forensics); only the keys this repo pins are modeled.
+// verified in the briefs' forensics); only the keys this repo pins are modeled.
 type mutantTimeout struct {
 	Duration  string `yaml:"duration"`
 	OnTimeout string `yaml:"on_timeout"`
@@ -42,17 +62,27 @@ type mutantResults struct {
 	ByExitCode map[string]string `yaml:"by_exit_code"`
 }
 
+// mutantTestMapping mirrors one entry of golens-mutant 0.3.2's []config.TestMapping:
+// a {pattern, tests} struct — pattern globs the package-relative file path, tests
+// is the selector list substituted for the {tests} macro, and the ordered list is
+// first-match-wins. The single-entry file→suite mapping form is rejected by the
+// engine's validation, so the struct shape is the only parseable contract.
+type mutantTestMapping struct {
+	Pattern string   `yaml:"pattern"`
+	Tests   []string `yaml:"tests"`
+}
+
 type mutantMutation struct {
-	TargetRoots         []string          `yaml:"target_roots"`
-	PackageMarker       string            `yaml:"package_marker"`
-	FilePatterns        []string          `yaml:"file_patterns"`
-	FileExcludePatterns []string          `yaml:"file_exclude_patterns"`
-	Tests               map[string]string `yaml:"tests"`
-	TestsFallback       string            `yaml:"tests_fallback"`
-	AllTests            string            `yaml:"all_tests"`
-	Commands            []string          `yaml:"commands"`
-	Timeout             mutantTimeout     `yaml:"timeout"`
-	Results             mutantResults     `yaml:"results"`
+	TargetRoots         []string            `yaml:"target_roots"`
+	PackageMarker       string              `yaml:"package_marker"`
+	FilePatterns        []string            `yaml:"file_patterns"`
+	FileExcludePatterns []string            `yaml:"file_exclude_patterns"`
+	Tests               []mutantTestMapping `yaml:"tests"`
+	TestsFallback       string              `yaml:"tests_fallback"`
+	AllTests            string              `yaml:"all_tests"`
+	Commands            []string            `yaml:"commands"`
+	Timeout             mutantTimeout       `yaml:"timeout"`
+	Results             mutantResults       `yaml:"results"`
 }
 
 type mutantWorkspace struct {
@@ -133,9 +163,9 @@ func flagValue(t *testing.T, fields []string, flag string) string {
 	return ""
 }
 
-// TestMutantGoConfig pins mutant-go.yaml to the brief's file map (Q-C1=A plus
-// the threshold ruling): one whole-module gremlins work unit, sentinel-pinned,
-// with gremlins' threshold exit codes feeding mutant's classification map.
+// TestMutantGoConfig pins mutant-go.yaml to the briefs' file map (Q-C1=A plus the
+// threshold and exit-code rulings): one whole-module gremlins work unit,
+// sentinel-pinned, with gremlins' exit codes classified engine-as-command.
 func TestMutantGoConfig(t *testing.T) {
 	cfg := readMutantConfig(t, "mutant-go.yaml")
 
@@ -149,8 +179,17 @@ func TestMutantGoConfig(t *testing.T) {
 		if len(cfg.Mutation.FilePatterns) != 1 {
 			t.Fatalf("file_patterns = %v, want exactly one sentinel file (Q-C1=A)", cfg.Mutation.FilePatterns)
 		}
+		// The examples exclusion stays the only file-level pattern: discovery
+		// matches excludes against package-relative paths, so no file exclude
+		// can reach the .work cache-discovery leak — the phantom .work/cache
+		// package's sentinel rel path ("golens.go") is identical to the real
+		// root file's. The real guard is package-level, in the Makefile's
+		// mutate-go recipe: `mutant --exempt '.work/**'` (pinned by
+		// TestMutantMakefileWiring; see also
+		// golens-mutant-target-discovery-scans-own-work-cache in
+		// backlog/bugs/bug-index.md).
 		if !slices.Equal(cfg.Mutation.FileExcludePatterns, []string{"examples/**"}) {
-			t.Errorf("file_exclude_patterns = %v, want [examples/**] (the repo's established examples exclusion)", cfg.Mutation.FileExcludePatterns)
+			t.Errorf("file_exclude_patterns = %v, want [examples/**] (package-relative matching cannot exclude the .work workspace; the leak is guarded by mutant --exempt '.work/**' in the Makefile)", cfg.Mutation.FileExcludePatterns)
 		}
 	})
 
@@ -179,12 +218,22 @@ func TestMutantGoConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("threshold exit codes classify as killed", func(t *testing.T) {
-		codes := cfg.Mutation.Results.ByExitCode
-		for code, want := range map[string]string{"0": "survived", "10": "killed", "11": "killed"} {
-			if got := codes[code]; got != want {
-				t.Errorf("by_exit_code[%q] = %q, want %s", code, got, want)
-			}
+	t.Run("exit codes classify engine-as-command", func(t *testing.T) {
+		// gremlins is the engine mutant shells out to, so its exits invert
+		// mutant's tool-as-command default: 0 = thresholds met = the tests
+		// killed every mutant (killed — the good outcome); 10/11 = threshold
+		// failure = real survivors; 127 = engine missing = error, never a
+		// mutation result. The map is pinned exactly: mutant's residual
+		// default classifies any unmapped nonzero exit as killed, so an
+		// extra or widened mapping here would silently re-arm that bug.
+		want := map[string]string{
+			"0":   "killed",
+			"10":  "survived",
+			"11":  "survived",
+			"127": "error",
+		}
+		if !maps.Equal(cfg.Mutation.Results.ByExitCode, want) {
+			t.Errorf("by_exit_code = %v, want %v (engine-as-command semantics; only 0/10/11/127 mapped)", cfg.Mutation.Results.ByExitCode, want)
 		}
 	})
 
@@ -234,7 +283,7 @@ func TestMutantGoSentinel(t *testing.T) {
 	}
 }
 
-// TestMutantJSConfig pins mutant-js.yaml to the brief's file map (Q-C2=A): the
+// TestMutantJSConfig pins mutant-js.yaml to the briefs' file map (Q-C2=A): the
 // config is live-shaped today but dormant — no package.json exists yet, and the
 // {tests} entries carry testing-toolchain.md's reference verbatim until that
 // task resolves them.
@@ -256,24 +305,41 @@ func TestMutantJSConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("dormant wiring: package.json marker and verbatim suite references", func(t *testing.T) {
-		if cfg.Mutation.PackageMarker != "package.json" {
-			t.Errorf("package_marker = %q, want package.json (created by testing-toolchain.md)", cfg.Mutation.PackageMarker)
+	t.Run("tests is an ordered list of {pattern, tests} suite mappings", func(t *testing.T) {
+		// mutant 0.3.2 parses tests as []config.TestMapping — an ordered,
+		// first-match-wins list of {pattern, tests} structs. The map shape an
+		// earlier wiring shipped does not parse and is rejected by the
+		// engine's validation, which is exactly what this subtest pins
+		// against.
+		want := []struct{ pattern, suite string }{
+			{"internal/golens/ui/static/dashboard.js", "dashboard.js suite"},
+			{"internal/golens/ui/static/alerts.js", "alerts.js suite"},
+			{"internal/golens/ui/static/common.js", "common.js suite"},
 		}
-		if len(cfg.Mutation.Tests) != len(cfg.Mutation.FilePatterns) {
-			t.Fatalf("tests has %d entries for %d file patterns", len(cfg.Mutation.Tests), len(cfg.Mutation.FilePatterns))
+		if len(cfg.Mutation.Tests) != len(want) {
+			t.Fatalf("tests has %d entries, want %d (one {pattern, tests} mapping per script)", len(cfg.Mutation.Tests), len(want))
 		}
-		for _, p := range cfg.Mutation.FilePatterns {
-			v, ok := cfg.Mutation.Tests[p]
-			if !ok {
-				t.Errorf("tests has no entry for %s", p)
+		for i, w := range want {
+			m := cfg.Mutation.Tests[i]
+			if m.Pattern != w.pattern {
+				t.Errorf("tests[%d].pattern = %q, want %q (dashboard/alerts/common, the file_patterns order)", i, m.Pattern, w.pattern)
+				continue
+			}
+			if len(m.Tests) != 1 {
+				t.Errorf("tests[%d].tests = %v, want a one-element selector list ([]config.TestMapping: tests is the list substituted for {tests})", i, m.Tests)
 				continue
 			}
 			// Until testing-toolchain.md lands, entries carry its reference
 			// verbatim; the activation round resolves them and updates this pin.
-			if !strings.Contains(v, "testing-toolchain.md") {
-				t.Errorf("tests[%s] = %q, want the verbatim testing-toolchain.md reference (Q-C2=A dormancy shape)", p, v)
+			if !strings.Contains(m.Tests[0], "testing-toolchain.md") || !strings.Contains(m.Tests[0], w.suite) {
+				t.Errorf("tests[%d].tests = %v, want the verbatim testing-toolchain.md reference naming the %s (Q-C2=A dormancy shape)", i, m.Tests, w.suite)
 			}
+		}
+	})
+
+	t.Run("dormant wiring: package.json marker gates the live runs", func(t *testing.T) {
+		if cfg.Mutation.PackageMarker != "package.json" {
+			t.Errorf("package_marker = %q, want package.json (created by testing-toolchain.md)", cfg.Mutation.PackageMarker)
 		}
 	})
 
@@ -297,12 +363,18 @@ func TestMutantJSConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("break exit code classifies as killed", func(t *testing.T) {
-		codes := cfg.Mutation.Results.ByExitCode
-		for code, want := range map[string]string{"0": "survived", "1": "killed"} {
-			if got := codes[code]; got != want {
-				t.Errorf("by_exit_code[%q] = %q, want %s", code, got, want)
-			}
+	t.Run("exit codes classify engine-as-command", func(t *testing.T) {
+		// StrykerJS-as-command: 0 = at/above thresholds.break = the tests
+		// killed the mutants (killed — the good outcome); 1 = below break =
+		// real survivors; 127 = engine missing = error. Exact pin, same
+		// residual-default rationale as the Go map.
+		want := map[string]string{
+			"0":   "killed",
+			"1":   "survived",
+			"127": "error",
+		}
+		if !maps.Equal(cfg.Mutation.Results.ByExitCode, want) {
+			t.Errorf("by_exit_code = %v, want %v (engine-as-command semantics; only 0/1/127 mapped)", cfg.Mutation.Results.ByExitCode, want)
 		}
 	})
 
@@ -414,9 +486,10 @@ func makeRules(t *testing.T) map[string]makeRule {
 }
 
 // TestMutantMakefileWiring pins the Q-C3=A rule's teeth and its limits:
-// mutate-go/mutate-js invoke mutant with their configs, mutate aggregates both,
-// and the per-PR gates (test, ci) never invoke mutation tooling — mutation runs
-// stay deliberate acts, not a per-PR tax.
+// mutate-go/mutate-js invoke mutant with their configs, mutate-go refuses to
+// run without gremlins installed, mutate aggregates both, and the per-PR gates
+// (test, ci) never invoke mutation tooling — mutation runs stay deliberate
+// acts, not a per-PR tax.
 func TestMutantMakefileWiring(t *testing.T) {
 	rules := makeRules(t)
 
@@ -430,9 +503,60 @@ func TestMutantMakefileWiring(t *testing.T) {
 				t.Fatalf("Makefile has no %s target", target)
 			}
 			joined := strings.Join(r.recipe, "\n")
-			if !strings.Contains(joined, "mutant --config "+config) {
-				t.Errorf("%s recipe = %q, want it to run `mutant --config %s`", target, joined, config)
+			if !strings.Contains(joined, "--config "+config) {
+				t.Errorf("%s recipe = %q, want it to run mutant with --config %s", target, joined, config)
 			}
+		}
+	})
+
+	t.Run("mutate-go refuses to run without gremlins", func(t *testing.T) {
+		// The preflight from 20261130-0650: with gremlins absent the shell
+		// logged `sh: 1: gremlins: not found` and exited 127, which the old
+		// exit map classified as killed — a fake "100.0% mutation score" in
+		// 250 ms. The guard must fail fast with the install hint, before
+		// mutant is ever invoked.
+		const hint = "go install github.com/go-gremlins/gremlins/cmd/gremlins@latest"
+		r, ok := rules["mutate-go"]
+		if !ok {
+			t.Fatalf("Makefile has no mutate-go target")
+		}
+		joined := strings.Join(r.recipe, "\n")
+		if !strings.Contains(joined, "command -v gremlins") {
+			t.Errorf("mutate-go recipe = %q, want a gremlins preflight (`command -v gremlins`; exit 127 must never masquerade as a mutation result)", joined)
+		}
+		if !strings.Contains(joined, hint) {
+			t.Errorf("mutate-go recipe = %q, want the install hint %q", joined, hint)
+		}
+		preflight, invoke := -1, -1
+		for i, line := range r.recipe {
+			if preflight < 0 && strings.Contains(line, "command -v gremlins") {
+				preflight = i
+			}
+			if strings.Contains(line, "--config mutant-go.yaml") {
+				invoke = i
+			}
+		}
+		if preflight < 0 || invoke < 0 || preflight > invoke {
+			t.Errorf("mutate-go recipe = %q, want the gremlins preflight before the mutant invocation (fail fast, before any result can be recorded)", r.recipe)
+		}
+	})
+
+	t.Run("mutate-go exempts mutant's own workspace from discovery", func(t *testing.T) {
+		// The package-level guard from 20261130-0650 (M2b): discovery matches
+		// file excludes against package-relative paths, so no
+		// file_exclude_patterns entry can reach the .work cache — the phantom
+		// .work/cache package's sentinel rel path ("golens.go") is identical
+		// to the real root file's. Only this flag keeps mutant's own synced
+		// workspace copy from being discovered (and prepared) as a second
+		// target package.
+		const exempt = "--exempt '.work/**'"
+		r, ok := rules["mutate-go"]
+		if !ok {
+			t.Fatalf("Makefile has no mutate-go target")
+		}
+		joined := strings.Join(r.recipe, "\n")
+		if !strings.Contains(joined, exempt) {
+			t.Errorf("mutate-go recipe = %q, want the package-level %s (file excludes are package-relative and cannot reach the .work cache-discovery leak)", joined, exempt)
 		}
 	})
 

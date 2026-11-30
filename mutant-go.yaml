@@ -9,21 +9,30 @@ mutation:
   target_roots: ["."]
   package_marker: go.mod
   file_patterns: ["golens.go"]
+  # Discovery matches these against package-relative paths, so they cannot see
+  # inside mutant's own workspace: .work/cache syncs a full repo copy (go.mod
+  # included), its phantom "golens.go" is package-relative and this single-segment
+  # pattern never matches it. The .work cache package itself is excluded at
+  # package level in the Makefile recipe: mutant --exempt '.work/**'.
   file_exclude_patterns: ["examples/**"]
   tests_fallback: all
   all_tests: "./..."
   commands:
     # Threshold ruling: efficacy >= 80 (exit 10 below), mutant coverage >= 80 (exit 11 below).
     # gremlins runs `go test` per mutant internally; --output gives mutant per-file JSON to classify.
+    # Classification (engine-as-command): gremlins exit 0 → killed (thresholds met, every mutant
+    # the tests caught — the good outcome); exit 10/11 → survived (threshold-fail = real
+    # survivors); exit 127 → error (engine missing; never a mutation result).
     - "gremlins unleash --output {target_dir}/gremlins.json --threshold-efficacy 80 --threshold-mcover 80"
   timeout:
     duration: 30m
     on_timeout: continue
   results:
     by_exit_code:
-      "0": survived
-      "10": killed
-      "11": killed
+      "0": killed
+      "10": survived
+      "11": survived
+      "127": error
 
 workspace:
   bootstrap: "go mod download"

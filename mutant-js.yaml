@@ -16,10 +16,20 @@ mutation:
   # directory outside internal/golens/ui/static/" (go:embed gotcha keeps test
   # files out of the embedded assets). Entries carry that reference verbatim
   # until that task lands; resolve them in-sandbox then.
+  #
+  # Schema (engine master, []config.TestMapping): each entry is {pattern, tests};
+  # the ordered list is first-match-wins, pattern globs the package-relative file
+  # path, tests is the selector list substituted for {tests}.
   tests:
-    internal/golens/ui/static/dashboard.js: "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — dashboard.js suite>"
-    internal/golens/ui/static/alerts.js: "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — alerts.js suite>"
-    internal/golens/ui/static/common.js: "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — common.js suite>"
+    - pattern: "internal/golens/ui/static/dashboard.js"
+      tests:
+        - "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — dashboard.js suite>"
+    - pattern: "internal/golens/ui/static/alerts.js"
+      tests:
+        - "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — alerts.js suite>"
+    - pattern: "internal/golens/ui/static/common.js"
+      tests:
+        - "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — common.js suite>"
   commands:
     # Sanity first: the suite must be green before any mutant runs.
     - "node --test {tests}"
@@ -30,9 +40,13 @@ mutation:
     duration: 30m
     on_timeout: continue
   results:
+    # StrykerJS-as-command: exit 0 → killed (at/above thresholds.break, tests caught the mutants —
+    # the good outcome); exit 1 → survived (below break = real survivors); exit 127 → error
+    # (engine missing; never a mutation result).
     by_exit_code:
-      "0": survived
-      "1": killed
+      "0": killed
+      "1": survived
+      "127": error
 
 workspace:
   sync_exclude_patterns: [".git", "node_modules", "reports", ".work"]
