@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 )
-
 // Registry is the source of truth (Layer 2). It owns the metric store, the
 // non-blocking ingestion queue, the background aggregation loop, optional
 // persistence, and OTLP export.
@@ -36,6 +35,10 @@ type Registry struct {
 	storage  Storage
 	exporter *otlpExporter
 	agg      *aggregator
+
+	// exportTicker is the OTLP export cadence ticker created by loop's first
+	// iteration; stopped on shutdown by finalFlush.
+	exportTicker *time.Ticker
 
 	endpoints   *endpointTracker
 	cardinality *cardinalityTracker
@@ -103,106 +106,142 @@ func New(cfg Config) (*Registry, error) {
 		auth:    auth,
 	}
 
-	// Compile path filters once. An uncompilable pattern is a startup error,
-	// not a silently dropped filter line.
-	for _, p := range cfg.IncludePatterns {
-		re, err := regexp.Compile(p)
-		if err != nil {
-			return nil, fmt.Errorf("golens: invalid include_patterns entry %q: %w", p, err)
-		}
-		r.include = append(r.include, re)
+	if err := r.compilePathFilters(cfg); err != nil {
+		return nil, err
 	}
-	for _, p := range cfg.ExcludePatterns {
-		re, err := regexp.Compile(p)
-		if err != nil {
-			return nil, fmt.Errorf("golens: invalid exclude_patterns entry %q: %w", p, err)
-		}
-		r.exclude = append(r.exclude, re)
+	if err := r.initStorage(cfg); err != nil {
+		return nil, err
 	}
-
-	// Persistence backend.
-	switch cfg.Storage.Backend {
-	case "sqlite":
-		s, err := newSQLiteStorage(cfg.Storage.Path)
-		if err != nil {
-			return nil, err
-		}
-		r.storage = s
-	default:
-		r.storage = newMemoryStorage(cfg.Storage.TTL)
-	}
-
 	r.agg = newAggregator(r.storage, cfg.FlushInterval)
 
 	r.endpoints = newEndpointTracker(cfg.MaxEndpoints)
 
 	r.cardinality = newCardinalityTracker(cfg.MaxLabelSeriesPerMetric, cfg.Debug)
 
-	// Alert subsystem: store + evaluator.
-	if cfg.Alerts.Enabled {
-		var alertDB *sql.DB
-		// If the main storage is SQLite, reuse its connection for alerts.
-		if s, ok := r.storage.(*sqliteStorage); ok {
-			r.alertStore = newAlertStoreFromDB(s.db)
-			alertDB = s.db
-		} else {
-			var err error
-			r.alertStore, alertDB, err = newAlertStore(cfg.Storage)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if err := r.alertStore.InitRules(context.Background()); err != nil {
-			if alertDB != nil {
-				alertDB.Close()
-			}
-			return nil, fmt.Errorf("golens: init alert store: %w", err)
-		}
-		if len(cfg.Alerts.Rules) > 0 {
-			_ = r.alertStore.SeedFromConfig(context.Background(), cfg.Alerts.Rules)
-		}
-		r.alerter = newAlerter(r, r.alertStore, cfg.Alerts)
-		// Load persisted rules into the alerter.
-		if stored, err := r.alertStore.LoadRules(context.Background()); err == nil {
-			for _, rule := range stored {
-				r.alerter.rules[rule.ID] = &rule
-			}
-		}
+	if err := r.initAlerts(cfg); err != nil {
+		return nil, err
 	}
 
 	if cfg.OTLP.Enabled {
 		r.exporter = newOTLPExporter(cfg.OTLP)
 	}
 
-	// Dashboard layout persistence: the sqlite store wins when configured
-	// (the file path is then not consulted), else the file path applies.
-	// Load the saved document, falling back to defaults when unset or
-	// unreadable.
+	if err := r.initDashboardPersistence(cfg); err != nil {
+		return nil, err
+	}
+	r.dash = r.loadDashboardConfig()
+	r.registerCanonicalMetrics()
+
+	return r, nil
+}
+
+// compilePathFilters compiles the include/exclude pattern lists once. An
+// uncompilable pattern is a startup error, not a silently dropped filter line.
+func (r *Registry) compilePathFilters(cfg Config) error {
+	for _, p := range cfg.IncludePatterns {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return fmt.Errorf("golens: invalid include_patterns entry %q: %w", p, err)
+		}
+		r.include = append(r.include, re)
+	}
+	for _, p := range cfg.ExcludePatterns {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			return fmt.Errorf("golens: invalid exclude_patterns entry %q: %w", p, err)
+		}
+		r.exclude = append(r.exclude, re)
+	}
+	return nil
+}
+
+// initStorage opens the configured persistence backend: sqlite when selected,
+// the in-memory store otherwise.
+func (r *Registry) initStorage(cfg Config) error {
+	switch cfg.Storage.Backend {
+	case "sqlite":
+		s, err := newSQLiteStorage(cfg.Storage.Path)
+		if err != nil {
+			return err
+		}
+		r.storage = s
+	default:
+		r.storage = newMemoryStorage(cfg.Storage.TTL)
+	}
+	return nil
+}
+
+// initAlerts builds the alert subsystem: store + evaluator. When the main
+// storage is SQLite its connection is reused for alerts.
+func (r *Registry) initAlerts(cfg Config) error {
+	if !cfg.Alerts.Enabled {
+		return nil
+	}
+	var alertDB *sql.DB
+	if s, ok := r.storage.(*sqliteStorage); ok {
+		r.alertStore = newAlertStoreFromDB(s.db)
+		alertDB = s.db
+	} else {
+		var err error
+		r.alertStore, alertDB, err = newAlertStore(cfg.Storage)
+		if err != nil {
+			return err
+		}
+	}
+	if err := r.alertStore.InitRules(context.Background()); err != nil {
+		if alertDB != nil {
+			alertDB.Close()
+		}
+		return fmt.Errorf("golens: init alert store: %w", err)
+	}
+	if len(cfg.Alerts.Rules) > 0 {
+		_ = r.alertStore.SeedFromConfig(context.Background(), cfg.Alerts.Rules)
+	}
+	r.alerter = newAlerter(r, r.alertStore, cfg.Alerts)
+	r.loadStoredAlertRules()
+	return nil
+}
+
+// loadStoredAlertRules loads persisted rules into the alerter. A read
+// failure leaves the in-memory (config-seeded) set untouched.
+func (r *Registry) loadStoredAlertRules() {
+	if stored, err := r.alertStore.LoadRules(context.Background()); err == nil {
+		for _, rule := range stored {
+			r.alerter.rules[rule.ID] = &rule
+		}
+	}
+}
+
+// initDashboardPersistence wires the dashboard layout document's store: the
+// sqlite database wins when configured (the file path is then not consulted
+// and ignored with a warning), else the file path applies. A database that
+// cannot be opened is a startup error.
+func (r *Registry) initDashboardPersistence(cfg Config) error {
 	if cfg.UI.DashboardConfigDB != "" {
 		db, err := newDashConfigDB(cfg.UI.DashboardConfigDB)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		r.dashDB = db
 		if cfg.UI.DashboardConfig != "" {
 			log.Printf("[golens] warning: ui.dashboard_config %q ignored; ui.dashboard_config_db takes precedence", cfg.UI.DashboardConfig)
 		}
-	} else {
-		r.dashPath = cfg.UI.DashboardConfig
+		return nil
 	}
-	r.dash = r.loadDashboardConfig()
+	r.dashPath = cfg.UI.DashboardConfig
+	return nil
+}
 
-	// Pre-register the canonical RED metrics so they always exist.
+// registerCanonicalMetrics pre-registers the canonical RED metrics so they
+// always exist, plus the per-class request counters the dashboard status
+// breakdown reads (fed by the middleware; fixed names, no labels).
+func (r *Registry) registerCanonicalMetrics() {
 	r.mustRegister("http_requests_total", CounterType, "Total HTTP requests", []string{"method", "path", "status"}, nil)
 	r.mustRegister("http_request_errors_total", CounterType, "HTTP errors (status >= 400)", []string{"method", "path"}, nil)
 	r.mustRegister("http_request_duration_seconds", HistogramType, "HTTP request latency", []string{"method", "path"}, DefaultHistogramBounds)
-	// Per-class request counters for the dashboard status breakdown (fed by
-	// the middleware; fixed names, no labels).
 	for _, class := range httpStatusClasses {
 		r.mustRegister("http_requests_total_"+class, CounterType, "HTTP requests with "+class+" status", nil, nil)
 	}
-
-	return r, nil
 }
 
 func (r *Registry) mustRegister(name string, t MetricType, desc string, labels []string, bounds []float64) {
@@ -310,29 +349,9 @@ func (r *Registry) loop() {
 	flush := time.NewTicker(r.cfg.FlushInterval)
 	defer flush.Stop()
 
-	var export <-chan time.Time
-	if r.exporter != nil {
-		t := time.NewTicker(r.cfg.OTLP.Interval)
-		export = t.C
-		defer t.Stop()
-	}
-
-	// Integrated alert mode: ticker channel consumed here in the main loop.
-	var alertTick <-chan time.Time
-	if r.alerter != nil && r.cfg.Alerts.Mode == "integrated" {
-		alertTick = r.alerter.C()
-	}
-
-	// Resolve the shutdown channel once; the loop body must not re-evaluate
-	// it every iteration (that would allocate a channel per spin).
-	done := r.ctx.Done()
-	if r.ctx == nil {
-		done = nil // never fires; relies on r.stop instead
-	}
-
 	for {
 		select {
-		case <-done:
+		case <-r.ctxDone():
 			r.finalFlush()
 			return
 		case <-r.stop:
@@ -342,12 +361,43 @@ func (r *Registry) loop() {
 			r.process(s)
 		case <-flush.C:
 			r.agg.flushAll(r)
-		case <-alertTick:
+		case <-r.alertTick():
 			r.alerter.evaluate(r.ctx)
-		case <-export:
+		case <-r.exportTick():
 			r.exportBatch()
 		}
 	}
+}
+
+// ctxDone returns the shutdown channel: Start's context cancellation when one
+// was provided, else nil (never fires; relies on r.stop instead).
+func (r *Registry) ctxDone() <-chan struct{} {
+	if r.ctx == nil {
+		return nil
+	}
+	return r.ctx.Done()
+}
+
+// alertTick resolves the integrated alert mode's ticker channel; consumed in
+// the main loop alongside the other cases. nil when alerts are disabled or
+// running standalone.
+func (r *Registry) alertTick() <-chan time.Time {
+	if r.alerter == nil || r.cfg.Alerts.Mode != "integrated" {
+		return nil
+	}
+	return r.alerter.C()
+}
+
+// exportTick resolves the OTLP export ticker channel; nil when export is off.
+// The ticker is created once and stopped by finalFlush.
+func (r *Registry) exportTick() <-chan time.Time {
+	if r.exporter == nil {
+		return nil
+	}
+	if r.exportTicker == nil {
+		r.exportTicker = time.NewTicker(r.cfg.OTLP.Interval)
+	}
+	return r.exportTicker.C
 }
 
 // process applies an ingested sample to the metric store.
@@ -402,6 +452,10 @@ func (r *Registry) exportBatch() {
 // shutdown. It closes the storage backend exactly once.
 func (r *Registry) finalFlush() {
 	r.agg.flushAll(r)
+	if r.exportTicker != nil {
+		r.exportTicker.Stop()
+		r.exportTicker = nil
+	}
 	if r.exporter != nil {
 		r.exportBatch()
 	}
@@ -517,14 +571,32 @@ func (r *Registry) History(name string, dur time.Duration) HistorySeries {
 		return HistorySeries{Name: name}
 	}
 
-	// Get histogram bounds if this is a histogram metric
-	var histogramBounds []float64
-	r.mu.RLock()
-	if m, ok := r.metrics[name]; ok && m.Type == HistogramType {
-		histogramBounds = m.value.bounds
+	histogramBounds := r.histogramBounds(name)
+	pts := historyPoints(aggs, histogramBounds)
+	return HistorySeries{
+		Name:            name,
+		Points:          pts,
+		HistogramBounds: histogramBounds,
 	}
-	r.mu.RUnlock()
+}
 
+// histogramBounds returns the metric's bucket boundaries when it is a
+// histogram metric, else nil.
+func (r *Registry) histogramBounds(name string) []float64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if m, ok := r.metrics[name]; ok && m.Type == HistogramType {
+		return m.value.bounds
+	}
+	return nil
+}
+
+// historyPoints projects aggregated windows onto renderable points, normalizing
+// each point's buckets to the metric's bounds order (with the overflow bucket
+// last) when bounds exist. Storage may hold bucket slices in arbitrary order
+// (map-iteration order is scrambled at flush time); this also repairs data
+// already at rest, and matches the client's index-against-bounds layout.
+func historyPoints(aggs []AggregatedMetric, histogramBounds []float64) []HistoryPoint {
 	pts := make([]HistoryPoint, 0, len(aggs))
 	for _, a := range aggs {
 		avg := a.Sum / float64(a.Count)
@@ -539,20 +611,12 @@ func (r *Registry) History(name string, dur time.Duration) HistorySeries {
 			HistogramBuckets: a.HistogramBuckets,
 		})
 	}
-	// Storage may hold bucket slices in arbitrary order (map-iteration order
-	// is scrambled at flush time); normalize each point to the metric's
-	// bounds order with the overflow bucket last. This also repairs data
-	// already at rest, and matches the client's index-against-bounds layout.
 	if len(histogramBounds) > 0 {
 		for i := range pts {
 			pts[i].HistogramBuckets = orderedBuckets(pts[i].HistogramBuckets, histogramBounds)
 		}
 	}
-	return HistorySeries{
-		Name:            name,
-		Points:          pts,
-		HistogramBounds: histogramBounds,
-	}
+	return pts
 }
 
 // orderedBuckets rebuilds a stored bucket slice into bounds order, with the

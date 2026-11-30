@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -429,27 +430,9 @@ var timeframeChoices = []string{"5m", "30m", "1h", "4h", "12h", "24h", "1w", "cu
 func (r *Registry) metricsHistoryHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		q := req.URL.Query()
-		var dur time.Duration
-		if startStr := q.Get("start"); startStr != "" {
-			// Custom start: an absolute unix-seconds "from" overriding the
-			// relative presets (the dashboard's custom timeframe choice).
-			sec, err := strconv.ParseInt(startStr, 10, 64)
-			if err != nil || sec <= 0 {
-				http.Error(w, "invalid start; use unix seconds", http.StatusBadRequest)
-				return
-			}
-			dur = time.Since(time.Unix(sec, 0))
-		} else {
-			durStr := q.Get("duration")
-			if durStr == "" {
-				durStr = "1h"
-			}
-			d, ok := defaultDurations[durStr]
-			if !ok {
-				http.Error(w, "invalid duration; use 5m,30m,1h,4h,12h,24h,1w", http.StatusBadRequest)
-				return
-			}
-			dur = d
+		dur, ok := historyDuration(w, q)
+		if !ok {
+			return
 		}
 		// Batch form: /metrics/history?names=a,b,c returns {name: HistorySeries}
 		// so a panel grid costs one request per refresh.
@@ -470,6 +453,33 @@ func (r *Registry) metricsHistoryHandler() http.HandlerFunc {
 		}
 		writeJSON(w, r.History(name, dur))
 	}
+}
+
+// historyDuration resolves the request's chart window: ?start=<unix-seconds>
+// (the custom timeframe's absolute "from") overrides the relative ?duration=
+// presets. It writes the error response itself and reports whether the
+// request may proceed.
+func historyDuration(w http.ResponseWriter, q url.Values) (time.Duration, bool) {
+	if startStr := q.Get("start"); startStr != "" {
+		// Custom start: an absolute unix-seconds "from" overriding the
+		// relative presets (the dashboard's custom timeframe choice).
+		sec, err := strconv.ParseInt(startStr, 10, 64)
+		if err != nil || sec <= 0 {
+			http.Error(w, "invalid start; use unix seconds", http.StatusBadRequest)
+			return 0, false
+		}
+		return time.Since(time.Unix(sec, 0)), true
+	}
+	durStr := q.Get("duration")
+	if durStr == "" {
+		durStr = "1h"
+	}
+	d, ok := defaultDurations[durStr]
+	if !ok {
+		http.Error(w, "invalid duration; use 5m,30m,1h,4h,12h,24h,1w", http.StatusBadRequest)
+		return 0, false
+	}
+	return d, true
 }
 
 // hooksDataHandler returns hook metrics as HTML fragment for HTMX
@@ -689,6 +699,19 @@ func (r *Registry) cardOptions() cardOptions {
 // (metric name -> grid span "WxH") gives individual cards their own span; an
 // unset metric keeps the default cell.
 func applyCardDefaults(c *metricCard, s MetricSnapshot, p DashboardPanel, cardSizes map[string]string) {
+	applyCardBadge(c, s)
+	c.View = resolveCardView(s, p)
+	switch c.View {
+	case "gauge":
+		applyGaugeScale(c, s)
+	case "bars":
+		c.Bars = buildBars(s.Buckets)
+	}
+	applyCardSize(c, s, p, cardSizes)
+}
+
+// applyCardBadge fills the badge token and display value from the metric kind.
+func applyCardBadge(c *metricCard, s MetricSnapshot) {
 	switch s.Type {
 	case "counter":
 		c.Badge = "COUNTER"
@@ -708,36 +731,34 @@ func applyCardDefaults(c *metricCard, s MetricSnapshot, p DashboardPanel, cardSi
 		c.BadgeTone = "unknown"
 		c.DisplayValue = formatMetricValue(s.Name, s.Value)
 	}
+}
 
-	// Effective body view: the panel's saved chart type when it can be
-	// honored, else the default derived from the metric kind. A saved bars
-	// type on a bucket-less non-histogram metric falls back to a number
-	// instead of an empty chart; a bucket-less histogram always keeps the
-	// (empty) bars chart, whether the bars view was saved or derived.
+// resolveCardView picks the card's effective body view: the panel's saved
+// chart type when it can be honored, else the default derived from the metric
+// kind. A saved bars type on a bucket-less non-histogram metric falls back to
+// a number instead of an empty chart; a bucket-less histogram always keeps the
+// (empty) bars chart, whether the bars view was saved or derived.
+func resolveCardView(s MetricSnapshot, p DashboardPanel) string {
 	switch {
 	case p.ChartType == "gauge":
-		c.View = "gauge"
+		return "gauge"
 	case p.ChartType == "bars" && len(s.Buckets) > 0:
-		c.View = "bars"
+		return "bars"
 	case p.ChartType == "line":
-		c.View = "line"
+		return "line"
 	case p.ChartType == "big-number":
-		c.View = "number"
+		return "number"
 	default:
-		c.View = defaultCardView(s)
+		return defaultCardView(s)
 	}
-	switch c.View {
-	case "gauge":
-		applyGaugeScale(c, s)
-	case "bars":
-		c.Bars = buildBars(s.Buckets)
-	}
+}
 
-	// Grid span preset: the panel's saved width×height span wins, otherwise
-	// histograms get the wider span their bar rows need. "" renders the
-	// default 4×4 cell. Per-card sizes (card_sizes) apply when neither a
-	// panel size nor a default bars span is set — cards belong to the
-	// metric, not the placement, so the map wins over the "bars" default.
+// applyCardSize resolves the card's grid span: the panel's saved width×height
+// span wins, otherwise histograms get the wider span their bar rows need. ""
+// renders the default 4×4 cell. Per-card sizes (card_sizes) apply when neither
+// a panel size nor a default bars span is set — cards belong to the metric,
+// not the placement, so the map wins over the "bars" default.
+func applyCardSize(c *metricCard, s MetricSnapshot, p DashboardPanel, cardSizes map[string]string) {
 	switch {
 	case p.Size != "":
 		c.Size = p.Size
@@ -769,24 +790,7 @@ func applyGaugeScale(c *metricCard, s MetricSnapshot) {
 
 	// Smart defaults based on metric name patterns
 	if maxVal == 0 {
-		// Auto-detect reasonable max based on metric name
-		lowerName := strings.ToLower(s.Name)
-		switch {
-		case strings.Contains(lowerName, "percent") || strings.Contains(lowerName, "pct"):
-			maxVal = 100 // Percentage metrics
-		case strings.Contains(lowerName, "ratio") || strings.Contains(lowerName, "rate"):
-			maxVal = 1 // Ratio/rate metrics
-		case strings.Contains(lowerName, "bytes") || strings.Contains(lowerName, "mem"):
-			maxVal = s.Value * 2 // Memory metrics: 2x current value
-			if maxVal < 1024*1024 {
-				maxVal = 1024 * 1024
-			} // Min 1MB
-		default:
-			maxVal = s.Value * 1.5 // Default: 50% headroom
-			if maxVal < 10 {
-				maxVal = 10
-			} // Minimum scale
-		}
+		maxVal = autoGaugeMax(s)
 	}
 
 	// Degenerate range (min == max, or inverted): widen it so the needle
@@ -810,6 +814,32 @@ func applyGaugeScale(c *metricCard, s MetricSnapshot) {
 	// the needle sweeps the whole arc. Rounded to shed float noise (pct*1.8
 	// can land on 27.000000000000004) before the templates print it.
 	c.NeedleDeg = math.Round((pct*1.8-90)*100) / 100
+}
+
+// autoGaugeMax picks a maximum gauge value from the metric name: percentage
+// metrics read 0-100, ratio/rate metrics 0-1, memory metrics twice the
+// current value (min 1MB), everything else 50% headroom above the current
+// value (min 10).
+func autoGaugeMax(s MetricSnapshot) float64 {
+	lowerName := strings.ToLower(s.Name)
+	switch {
+	case strings.Contains(lowerName, "percent") || strings.Contains(lowerName, "pct"):
+		return 100 // Percentage metrics
+	case strings.Contains(lowerName, "ratio") || strings.Contains(lowerName, "rate"):
+		return 1 // Ratio/rate metrics
+	case strings.Contains(lowerName, "bytes") || strings.Contains(lowerName, "mem"):
+		maxVal := s.Value * 2 // Memory metrics: 2x current value
+		if maxVal < 1024*1024 {
+			maxVal = 1024 * 1024
+		} // Min 1MB
+		return maxVal
+	default:
+		maxVal := s.Value * 1.5 // Default: 50% headroom
+		if maxVal < 10 {
+			maxVal = 10
+		} // Minimum scale
+		return maxVal
+	}
 }
 
 func buildCards(snaps []MetricSnapshot) []metricCard {
@@ -908,32 +938,59 @@ func buildHTTPCardView(snaps []MetricSnapshot, view string) []metricCard {
 		view = httpViewTotals
 	}
 
-	var sumErrors, sumOther float64
-	for _, s := range snaps {
-		if !isHTTPMetric(s.Name) {
-			continue
-		}
-		lowerName := strings.ToLower(s.Name)
-		// The per-class children are read directly above; the labeled parent
-		// counts the same requests, so it only feeds the card when it is the
-		// only total available (no children recorded yet).
-		if strings.HasPrefix(lowerName, "http_requests_total") &&
-			!(lowerName == "http_requests_total" && classSum == 0) {
-			continue
-		}
-		// Error-specific metrics are counted separately.
-		if strings.Contains(lowerName, "error") {
-			sumErrors += s.Value
-			continue
-		}
-		sumOther += s.Value
-	}
+	sumErrors, sumOther := httpMetricTotals(snaps, classSum)
 
 	totalHTTP := classSum + sumOther
 	if totalHTTP == 0 {
 		return nil
 	}
 
+	columns := httpColumnsFor(view, classes, totalHTTP, sumErrors)
+	httpColumnHeights(columns)
+
+	// Create a single card with all HTTP metrics
+	card := metricCard{
+		Snapshot:     MetricSnapshot{Name: "http_requests_total", Description: "HTTP requests by status"},
+		Badge:        "COUNTER",
+		BadgeTone:    "counter",
+		View:         "http",
+		Size:         "12x4", // the HTTP card spans the full row
+		DisplayValue: fmtInt(totalHTTP),
+		Unit:         "requests",
+		HTTPColumns:  columns,
+		HTTPView:     view,
+	}
+
+	return []metricCard{card}
+}
+
+// httpMetricTotals sums the HTTP metrics the per-class counters do not
+// already account for. The per-class children are read directly by the
+// caller; the labeled parent counts the same requests, so it only feeds the
+// totals when it is the only total available (no children recorded yet).
+// Error-specific metrics are counted separately from the rest.
+func httpMetricTotals(snaps []MetricSnapshot, classSum float64) (sumErrors, sumOther float64) {
+	for _, s := range snaps {
+		if !isHTTPMetric(s.Name) {
+			continue
+		}
+		lowerName := strings.ToLower(s.Name)
+		if strings.HasPrefix(lowerName, "http_requests_total") &&
+			!(lowerName == "http_requests_total" && classSum == 0) {
+			continue
+		}
+		if strings.Contains(lowerName, "error") {
+			sumErrors += s.Value
+			continue
+		}
+		sumOther += s.Value
+	}
+	return sumErrors, sumOther
+}
+
+// httpColumnsFor renders the card's column set for the selected view:
+// totals (total + errors) or breakdown (2xx-5xx + total).
+func httpColumnsFor(view string, classes [len(httpStatusClasses)]float64, totalHTTP, sumErrors float64) []httpColumn {
 	var columns []httpColumn
 	if view == httpViewTotals {
 		columns = []httpColumn{
@@ -954,8 +1011,12 @@ func buildHTTPCardView(snaps []MetricSnapshot, view string) []metricCard {
 	for i := range columns {
 		columns[i].DisplayValue = formatCount(columns[i].Value)
 	}
+	return columns
+}
 
-	// Calculate heights relative to the maximum value
+// httpColumnHeights fills each column's bar height relative to the tallest
+// value, with a minimum visible height for non-zero columns.
+func httpColumnHeights(columns []httpColumn) {
 	maxVal := 0.0
 	for _, col := range columns {
 		if col.Value > maxVal {
@@ -971,21 +1032,6 @@ func buildHTTPCardView(snaps []MetricSnapshot, view string) []metricCard {
 			}
 		}
 	}
-
-	// Create a single card with all HTTP metrics
-	card := metricCard{
-		Snapshot:     MetricSnapshot{Name: "http_requests_total", Description: "HTTP requests by status"},
-		Badge:        "COUNTER",
-		BadgeTone:    "counter",
-		View:         "http",
-		Size:         "12x4", // the HTTP card spans the full row
-		DisplayValue: fmtInt(totalHTTP),
-		Unit:         "requests",
-		HTTPColumns:  columns,
-		HTTPView:     view,
-	}
-
-	return []metricCard{card}
 }
 
 func sumMetrics(snaps []MetricSnapshot) float64 {

@@ -1,4 +1,4 @@
-.PHONY: all build test test-race cover vet fmt lint tidy tidy-check ci example clean
+.PHONY: all build test test-race cover vet fmt lint cyclo tidy tidy-check ci example clean
 
 all: build test
 
@@ -41,6 +41,10 @@ fmt:
 ## lint: run golangci-lint (if installed)
 lint:
 	golangci-lint run ./...
+
+## cyclo: print the cyclomatic complexity report (the gate itself rides `make test`)
+cyclo:
+	go test -run TestCyclomaticComplexity -v .
 
 ## tidy: ensure go.mod/go.sum are clean
 tidy:

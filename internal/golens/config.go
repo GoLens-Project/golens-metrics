@@ -209,12 +209,31 @@ func LoadConfig(path string) (Config, error) {
 
 // applyDefaults fills zero-value fields that yaml.Unmarshal left blank.
 func (c *Config) applyDefaults() {
+	c.applyCoreDefaults()
+	c.applyQueueDefaults()
+	c.applyAlertDefaults()
+}
+
+// applyCoreDefaults covers storage, OTLP, UI polling, and the presentation
+// strings.
+func (c *Config) applyCoreDefaults() {
 	if c.Storage.Backend == "" {
 		c.Storage.Backend = "memory"
 	}
 	if c.Storage.TTL == 0 {
 		c.Storage.TTL = 24 * time.Hour
 	}
+	c.applyOTLPDefaults()
+	if c.UI.PollInterval == 0 {
+		c.UI.PollInterval = 5 * time.Second
+	}
+	if c.DashboardSubtitle == "" {
+		c.DashboardSubtitle = "discovery dashboard"
+	}
+}
+
+// applyOTLPDefaults covers the OTLP exporter's zero values.
+func (c *Config) applyOTLPDefaults() {
 	if c.OTLP.Protocol == "" {
 		c.OTLP.Protocol = "http"
 	}
@@ -230,9 +249,10 @@ func (c *Config) applyDefaults() {
 	if c.OTLP.Timeout == 0 {
 		c.OTLP.Timeout = 5 * time.Second
 	}
-	if c.UI.PollInterval == 0 {
-		c.UI.PollInterval = 5 * time.Second
-	}
+}
+
+// applyQueueDefaults covers the ingestion/eviction/flush sizing knobs.
+func (c *Config) applyQueueDefaults() {
 	if c.IngestQueueSize == 0 {
 		c.IngestQueueSize = 4096
 	}
@@ -251,9 +271,10 @@ func (c *Config) applyDefaults() {
 	if c.RuntimeMetrics.Interval == 0 {
 		c.RuntimeMetrics.Interval = 15 * time.Second
 	}
-	if c.DashboardSubtitle == "" {
-		c.DashboardSubtitle = "discovery dashboard"
-	}
+}
+
+// applyAlertDefaults covers the alerting subsystem's zero values.
+func (c *Config) applyAlertDefaults() {
 	if c.Alerts.Mode == "" {
 		c.Alerts.Mode = "integrated"
 	}

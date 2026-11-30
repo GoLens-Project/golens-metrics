@@ -16,10 +16,10 @@ func idSegment(seg string) bool {
 	digits, hex := 0, 0
 	for _, r := range seg {
 		switch {
-		case r >= '0' && r <= '9':
+		case isDigit(r):
 			digits++
 			hex++
-		case (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F'):
+		case isHex(r):
 			hex++
 		case r == '-':
 			// allow UUID-style separators
@@ -29,6 +29,15 @@ func idSegment(seg string) bool {
 	}
 	// all-digit of any length, or hex/hash/uuid of length (>=8 hex chars)
 	return digits == len(seg) || hex >= 8
+}
+
+// isDigit reports whether r is an ASCII decimal digit.
+func isDigit(r rune) bool { return r >= '0' && r <= '9' }
+
+// isHex reports whether r is an ASCII hex letter (digits were classified by
+// isDigit, which also flags them hex).
+func isHex(r rune) bool {
+	return (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
 }
 
 // normalizePath collapses id-like segments to ":id".

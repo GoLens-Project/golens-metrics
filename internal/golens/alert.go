@@ -432,24 +432,12 @@ func (a *alerter) run(ctx context.Context) {
 // This is the single evaluation pass, called either from Registry.loop()
 // (integrated mode) or from the standalone goroutine.
 func (a *alerter) evaluate(ctx context.Context) {
-	a.mu.RLock()
-	rules := make([]*AlertRule, 0, len(a.rules))
-	for _, r := range a.rules {
-		if r.Enabled {
-			rules = append(rules, r)
-		}
-	}
-	a.mu.RUnlock()
-
+	rules := a.enabledRules()
 	if len(rules) == 0 {
 		return
 	}
 
-	snapshots := a.registry.Snapshots()
-	snapMap := make(map[string]MetricSnapshot, len(snapshots))
-	for _, s := range snapshots {
-		snapMap[s.Name] = s
-	}
+	snapMap := a.snapshotMap()
 
 	now := time.Now()
 	for _, rule := range rules {
@@ -458,12 +446,7 @@ func (a *alerter) evaluate(ctx context.Context) {
 			continue
 		}
 
-		v := snap.Value
-		// For counters, use the raw value. For histograms, use the average.
-		if snap.Type == "histogram" && snap.Count > 0 {
-			v = snap.Avg
-		}
-
+		v := ruleValue(snap)
 		if !evaluateCondition(v, rule.Condition, rule.Threshold) {
 			continue
 		}
@@ -476,77 +459,127 @@ func (a *alerter) evaluate(ctx context.Context) {
 			continue
 		}
 
-		// Fire the alert.
-		a.mu.Lock()
-		rule.LastFired = now
-		a.mu.Unlock()
+		a.fireAlert(ctx, rule, v, now)
+	}
+}
 
-		entry := AlertLogEntry{
-			RuleID:    rule.ID,
-			RuleName:  rule.Name,
-			Metric:    rule.Metric,
-			Value:     v,
-			Threshold: rule.Threshold,
-			Condition: string(rule.Condition),
-			FiredAt:   now,
-		}
-
-		if a.store != nil {
-			if err := a.store.AppendLog(ctx, entry); err != nil {
-				if a.debug {
-					log.Printf("[golens] alert log append failed: %v", err)
-				}
-			}
-		}
-
-		if a.debug {
-			log.Printf("[golens] ALERT FIRED: %s (%s %s %.2f, value=%.2f)",
-				rule.Name, rule.Metric, rule.Condition, rule.Threshold, v)
-		}
-
-		// Send email notification if notifier is configured.
-		if a.notifier != nil && len(rule.EmailTo) > 0 {
-			data := buildAlertData(rule, v, now, a.registry.cfg.ProjectName)
-
-			subject := rule.EmailSubject
-			if subject == "" {
-				subject = "GoLens Alert: {{.RuleName}}"
-			}
-			subject, err := renderTextTemplate(subject, data)
-			if err != nil && a.debug {
-				log.Printf("[golens] alert subject template error: %v", err)
-			}
-
-			body := rule.EmailBody
-			if body == "" {
-				body = "Alert: {{.RuleName}}\nMetric: {{.Metric}}\nValue: {{.Value}} {{.ConditionLabel}} {{.Threshold}}\nFired at: {{.FiredAt}}"
-			}
-			var renderedBody string
-			var bodyErr error
-			if rule.EmailHTML {
-				renderedBody, bodyErr = renderHTMLTemplate(body, data)
-			} else {
-				renderedBody, bodyErr = renderTextTemplate(body, data)
-			}
-			if bodyErr != nil && a.debug {
-				log.Printf("[golens] alert body template error: %v", bodyErr)
-			}
-
-			msg := EmailMessage{
-				To:      rule.EmailTo,
-				Subject: subject,
-				Body:    renderedBody,
-				IsHTML:  rule.EmailHTML,
-			}
-			go func(m EmailMessage) {
-				if err := a.notifier.Send(ctx, m); err != nil {
-					if a.debug {
-						log.Printf("[golens] alert email send failed: %v", err)
-					}
-				}
-			}(msg)
+// enabledRules snapshots the enabled rule pointers under the read lock.
+func (a *alerter) enabledRules() []*AlertRule {
+	a.mu.RLock()
+	rules := make([]*AlertRule, 0, len(a.rules))
+	for _, r := range a.rules {
+		if r.Enabled {
+			rules = append(rules, r)
 		}
 	}
+	a.mu.RUnlock()
+	return rules
+}
+
+// snapshotMap indexes the current registry snapshots by metric name.
+func (a *alerter) snapshotMap() map[string]MetricSnapshot {
+	snapshots := a.registry.Snapshots()
+	snapMap := make(map[string]MetricSnapshot, len(snapshots))
+	for _, s := range snapshots {
+		snapMap[s.Name] = s
+	}
+	return snapMap
+}
+
+// ruleValue picks the compared value for a snapshot: counters use the raw
+// value; histograms their average.
+func ruleValue(snap MetricSnapshot) float64 {
+	if snap.Type == "histogram" && snap.Count > 0 {
+		return snap.Avg
+	}
+	return snap.Value
+}
+
+// fireAlert records one firing: stamps the rule, appends the log entry, logs
+// in debug mode, and dispatches the email notification when configured.
+func (a *alerter) fireAlert(ctx context.Context, rule *AlertRule, v float64, now time.Time) {
+	a.mu.Lock()
+	rule.LastFired = now
+	a.mu.Unlock()
+
+	entry := AlertLogEntry{
+		RuleID:    rule.ID,
+		RuleName:  rule.Name,
+		Metric:    rule.Metric,
+		Value:     v,
+		Threshold: rule.Threshold,
+		Condition: string(rule.Condition),
+		FiredAt:   now,
+	}
+
+	if a.store != nil {
+		if err := a.store.AppendLog(ctx, entry); err != nil {
+			if a.debug {
+				log.Printf("[golens] alert log append failed: %v", err)
+			}
+		}
+	}
+
+	if a.debug {
+		log.Printf("[golens] ALERT FIRED: %s (%s %s %.2f, value=%.2f)",
+			rule.Name, rule.Metric, rule.Condition, rule.Threshold, v)
+	}
+
+	a.sendAlertEmail(ctx, rule, v, now)
+}
+
+// sendAlertEmail renders and dispatches the rule's email notification when a
+// notifier is configured and the rule names recipients. The send runs in its
+// own goroutine so evaluation never blocks on SMTP.
+func (a *alerter) sendAlertEmail(ctx context.Context, rule *AlertRule, v float64, now time.Time) {
+	if a.notifier == nil || len(rule.EmailTo) == 0 {
+		return
+	}
+	data := buildAlertData(rule, v, now, a.registry.cfg.ProjectName)
+	subject, body := a.renderAlertEmail(rule, data)
+	msg := EmailMessage{
+		To:      rule.EmailTo,
+		Subject: subject,
+		Body:    body,
+		IsHTML:  rule.EmailHTML,
+	}
+	go func(m EmailMessage) {
+		if err := a.notifier.Send(ctx, m); err != nil {
+			if a.debug {
+				log.Printf("[golens] alert email send failed: %v", err)
+			}
+		}
+	}(msg)
+}
+
+// renderAlertEmail applies the rule's subject/body templates (falling back to
+// the defaults when unset); a template error keeps the raw template text and
+// is only logged in debug mode.
+func (a *alerter) renderAlertEmail(rule *AlertRule, data AlertData) (subject, body string) {
+	subject = rule.EmailSubject
+	if subject == "" {
+		subject = "GoLens Alert: {{.RuleName}}"
+	}
+	subject, err := renderTextTemplate(subject, data)
+	if err != nil && a.debug {
+		log.Printf("[golens] alert subject template error: %v", err)
+	}
+
+	body = rule.EmailBody
+	if body == "" {
+		body = "Alert: {{.RuleName}}\nMetric: {{.Metric}}\nValue: {{.Value}} {{.ConditionLabel}} {{.Threshold}}\nFired at: {{.FiredAt}}"
+	}
+	var renderedBody string
+	var bodyErr error
+	if rule.EmailHTML {
+		renderedBody, bodyErr = renderHTMLTemplate(body, data)
+	} else {
+		renderedBody, bodyErr = renderTextTemplate(body, data)
+	}
+	if bodyErr != nil && a.debug {
+		log.Printf("[golens] alert body template error: %v", bodyErr)
+	}
+	return subject, renderedBody
 }
 
 // condLabel maps a raw AlertCondition to a human-readable operator.

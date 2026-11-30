@@ -43,21 +43,29 @@ func (s *memoryStorage) Query(_ context.Context, q Query) ([]AggregatedMetric, e
 	defer s.mu.Unlock()
 	out := make([]AggregatedMetric, 0)
 	for _, b := range s.buckets {
-		if q.Name != "" && b.Name != q.Name {
-			continue
-		}
-		if !q.From.IsZero() && b.WindowEnd.Before(q.From) {
-			continue
-		}
-		if !q.To.IsZero() && b.WindowStart.After(q.To) {
-			continue
-		}
-		out = append(out, b)
-		if q.Limit > 0 && len(out) >= q.Limit {
-			break
+		if bucketMatches(b, q) {
+			out = append(out, b)
+			if q.Limit > 0 && len(out) >= q.Limit {
+				break
+			}
 		}
 	}
 	return out, nil
+}
+
+// bucketMatches reports whether a stored bucket passes the query filters:
+// name equality and the From/To window overlap.
+func bucketMatches(b AggregatedMetric, q Query) bool {
+	if q.Name != "" && b.Name != q.Name {
+		return false
+	}
+	if !q.From.IsZero() && b.WindowEnd.Before(q.From) {
+		return false
+	}
+	if !q.To.IsZero() && b.WindowStart.After(q.To) {
+		return false
+	}
+	return true
 }
 
 func (s *memoryStorage) Close() error { return nil }

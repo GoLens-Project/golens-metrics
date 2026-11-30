@@ -23,56 +23,8 @@ func (r *Registry) embedHandler() http.HandlerFunc {
 			kind, id = embedKindIDFromPath(req.URL.Path)
 		}
 
-		var secs []DashboardSection
-		var snaps []MetricSnapshot
-		var opts cardOptions
-
-		switch kind {
-		case "section":
-			secs = r.filterSectionSubtree(id)
-			if len(secs) == 0 {
-				http.NotFound(w, req)
-				return
-			}
-			opts = r.cardOptions()
-			snaps = r.Snapshots()
-
-		case "chart":
-			r.dashMu.Lock()
-			d := r.dash
-			p := r.findPanelByID(d, id)
-			r.dashMu.Unlock()
-			if p == nil {
-				http.NotFound(w, req)
-				return
-			}
-			opts = r.cardOptions()
-			// Render the panel's metric as the all-metrics card so its saved
-			// chart type / size overrides apply. The all-metrics block renders
-			// exactly this card because snaps is narrowed to this metric.
-			secs = []DashboardSection{
-				{ID: "embed-chart", Name: "Chart", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
-			}
-			if s, ok := r.Snapshot(p.Metric); ok {
-				snaps = []MetricSnapshot{s}
-			}
-			if opts.panels != nil {
-				opts.panels = map[string]DashboardPanel{p.Metric: *p}
-			}
-
-		case "block":
-			if !wellKnownBlocks[id] {
-				http.NotFound(w, req)
-				return
-			}
-			secs = []DashboardSection{
-				{ID: "embed-block", Name: blockDisplayName(id), Items: []DashboardSectionItem{{ID: id}}},
-			}
-			opts = r.cardOptions()
-			snaps = r.Snapshots()
-
-		default:
-			http.NotFound(w, req)
+		secs, snaps, opts, ok := r.embedKind(w, req, kind, id)
+		if !ok {
 			return
 		}
 
@@ -86,6 +38,73 @@ func (r *Registry) embedHandler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(buf.Bytes())
 	})
+}
+
+// embedKind resolves one embed unit to its section list, snapshots, and card
+// options. It writes the 404 itself for an unknown kind or missing unit and
+// reports whether the request may proceed.
+func (r *Registry) embedKind(w http.ResponseWriter, req *http.Request, kind, id string) (secs []DashboardSection, snaps []MetricSnapshot, opts cardOptions, ok bool) {
+	switch kind {
+	case "section":
+		return r.embedSection(w, req, id)
+	case "chart":
+		return r.embedChart(w, req, id)
+	case "block":
+		return r.embedBlock(w, req, id)
+	default:
+		http.NotFound(w, req)
+		return nil, nil, cardOptions{}, false
+	}
+}
+
+// embedSection resolves a section embed: the section subtree, all snapshots.
+func (r *Registry) embedSection(w http.ResponseWriter, req *http.Request, id string) ([]DashboardSection, []MetricSnapshot, cardOptions, bool) {
+	secs := r.filterSectionSubtree(id)
+	if len(secs) == 0 {
+		http.NotFound(w, req)
+		return nil, nil, cardOptions{}, false
+	}
+	return secs, r.Snapshots(), r.cardOptions(), true
+}
+
+// embedChart resolves a chart embed: the pinned panel's metric rendered as
+// the all-metrics card so its saved chart type / size overrides apply. The
+// all-metrics block renders exactly this card because snaps is narrowed to
+// this metric.
+func (r *Registry) embedChart(w http.ResponseWriter, req *http.Request, id string) ([]DashboardSection, []MetricSnapshot, cardOptions, bool) {
+	r.dashMu.Lock()
+	d := r.dash
+	p := r.findPanelByID(d, id)
+	r.dashMu.Unlock()
+	if p == nil {
+		http.NotFound(w, req)
+		return nil, nil, cardOptions{}, false
+	}
+	opts := r.cardOptions()
+	secs := []DashboardSection{
+		{ID: "embed-chart", Name: "Chart", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
+	}
+	if s, ok := r.Snapshot(p.Metric); ok {
+		snaps := []MetricSnapshot{s}
+		if opts.panels != nil {
+			opts.panels = map[string]DashboardPanel{p.Metric: *p}
+		}
+		return secs, snaps, opts, true
+	}
+	return secs, nil, opts, true
+}
+
+// embedBlock resolves a well-known block embed: a single-item band, all
+// snapshots. Unknown block ids 404.
+func (r *Registry) embedBlock(w http.ResponseWriter, req *http.Request, id string) ([]DashboardSection, []MetricSnapshot, cardOptions, bool) {
+	if !wellKnownBlocks[id] {
+		http.NotFound(w, req)
+		return nil, nil, cardOptions{}, false
+	}
+	secs := []DashboardSection{
+		{ID: "embed-block", Name: blockDisplayName(id), Items: []DashboardSectionItem{{ID: id}}},
+	}
+	return secs, r.Snapshots(), r.cardOptions(), true
 }
 
 // embedKindIDFromPath extracts kind and id from a literal-path embed URL
