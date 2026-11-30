@@ -1,0 +1,18 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stryker-mutator/stryker-js/master/packages/api/schema/stryker-schema.json",
+  "testRunner": "command",
+  "commandRunner": {
+    "command": "node --test js/"
+  },
+  "mutate": [
+    "internal/golens/ui/static/dashboard.js",
+    "internal/golens/ui/static/alerts.js",
+    "internal/golens/ui/static/common.js"
+  ],
+  "thresholds": {
+    "break": 80
+  },
+  "incremental": true,
+  "incrementalFile": "reports/js/stryker-incremental.json",
+  "reporters": ["clear-text", "html"]
+}

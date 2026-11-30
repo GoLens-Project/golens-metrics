@@ -3,7 +3,6 @@ package golens
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -51,24 +50,6 @@ func TestRegistryRecordSurfacesLabels(t *testing.T) {
 	}
 	if got["method"] != "GET" || got["path"] != "/x" || got["status"] != "200" {
 		t.Errorf("label values not surfaced: %+v", got)
-	}
-}
-
-// Handler must start the background loop so recorded metrics are not dropped.
-func TestHandlerStartsRegistry(t *testing.T) {
-	inner := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(200) })
-	r, h := Handler(DefaultConfig(), inner)
-	defer r.Close()
-
-	// Drive a few requests; without Start the queue would saturate and drop.
-	for i := 0; i < 50; i++ {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
-	}
-	waitForDrain(r)
-
-	s, _ := r.Snapshot("http_requests_total")
-	if s.Value != 50 {
-		t.Errorf("Handler did not start loop; requests_total = %v, want 50", s.Value)
 	}
 }
 

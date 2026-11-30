@@ -299,20 +299,9 @@ func defaultDashboardSections() []DashboardSection {
 // must name another existing section, and the parent graph must stay
 // acyclic — the server's recursive band render halts on exactly that.
 func validateDashboardSections(sections []DashboardSection, panels []DashboardPanel) error {
-	panelIDs := make(map[string]bool, len(panels))
-	panelMetrics := make(map[string]bool, len(panels))
-	for _, p := range panels {
-		if panelIDs[p.ID] {
-			return fmt.Errorf("duplicate panel id %q", p.ID)
-		}
-		panelIDs[p.ID] = true
-		if panelMetrics[p.Metric] {
-			return fmt.Errorf("duplicate panel metric %q", p.Metric)
-		}
-		panelMetrics[p.Metric] = true
-		if wellKnownBlocks[p.ID] {
-			return fmt.Errorf("panel id %q conflicts with a reserved block id", p.ID)
-		}
+	panelIDs, err := panelDefs(panels)
+	if err != nil {
+		return err
 	}
 	seenSection := make(map[string]bool, len(sections))
 	seenBlock := make(map[string]bool, len(sections))
@@ -324,49 +313,93 @@ func validateDashboardSections(sections []DashboardSection, panels []DashboardPa
 			return fmt.Errorf("duplicate section id %q", s.ID)
 		}
 		seenSection[s.ID] = true
-		seenPanel := make(map[string]bool, len(s.Items))
-		for _, item := range s.Items {
-			id := item.ID
-			if id == "" {
-				return fmt.Errorf("section %q has an empty item", s.ID)
-			}
-			if item.Size != "" && !validPanelSizes[item.Size] {
-				return fmt.Errorf("section %q item %q has an out-of-vocabulary size %q (allowed: %s)", s.ID, id, item.Size, sizeVocabList())
-			}
-			if wellKnownBlocks[id] {
-				if seenBlock[id] {
-					return fmt.Errorf("block %q appears in more than one place", id)
-				}
-				seenBlock[id] = true
-				continue
-			}
-			if !panelIDs[id] {
-				return fmt.Errorf("section %q references unknown panel %q", s.ID, id)
-			}
-			if seenPanel[id] {
-				return fmt.Errorf("panel %q appears twice in section %q", id, s.ID)
-			}
-			seenPanel[id] = true
+		if err := validateSectionItems(s, panelIDs, seenBlock); err != nil {
+			return err
 		}
 	}
-	// Parent-pointer integrity, after all ids are collected (a parent may be
-	// defined later in the list): no self-parent, no dangling id, no cycle.
+	parentOf, err := sectionParentMap(sections, seenSection)
+	if err != nil {
+		return err
+	}
+	return validateSectionCycles(sections, parentOf)
+}
+
+// panelDefs validates the document's panel definitions — duplicate ids,
+// duplicate metrics, and reserved block ids used as panel ids are rejected —
+// and returns the panel-id lookup the section items resolve against.
+func panelDefs(panels []DashboardPanel) (map[string]bool, error) {
+	panelIDs := make(map[string]bool, len(panels))
+	panelMetrics := make(map[string]bool, len(panels))
+	for _, p := range panels {
+		if panelIDs[p.ID] {
+			return nil, fmt.Errorf("duplicate panel id %q", p.ID)
+		}
+		panelIDs[p.ID] = true
+		if panelMetrics[p.Metric] {
+			return nil, fmt.Errorf("duplicate panel metric %q", p.Metric)
+		}
+		panelMetrics[p.Metric] = true
+		if wellKnownBlocks[p.ID] {
+			return nil, fmt.Errorf("panel id %q conflicts with a reserved block id", p.ID)
+		}
+	}
+	return panelIDs, nil
+}
+
+// validateSectionItems checks one band's items: non-empty ids, in-vocabulary
+// sizes, each well-known block id used at most once tree-wide, and panel
+// references resolvable and unrepeated within the band.
+func validateSectionItems(s DashboardSection, panelIDs, seenBlock map[string]bool) error {
+	seenPanel := make(map[string]bool, len(s.Items))
+	for _, item := range s.Items {
+		id := item.ID
+		if id == "" {
+			return fmt.Errorf("section %q has an empty item", s.ID)
+		}
+		if item.Size != "" && !validPanelSizes[item.Size] {
+			return fmt.Errorf("section %q item %q has an out-of-vocabulary size %q (allowed: %s)", s.ID, id, item.Size, sizeVocabList())
+		}
+		if wellKnownBlocks[id] {
+			if seenBlock[id] {
+				return fmt.Errorf("block %q appears in more than one place", id)
+			}
+			seenBlock[id] = true
+			continue
+		}
+		if !panelIDs[id] {
+			return fmt.Errorf("section %q references unknown panel %q", s.ID, id)
+		}
+		if seenPanel[id] {
+			return fmt.Errorf("panel %q appears twice in section %q", id, s.ID)
+		}
+		seenPanel[id] = true
+	}
+	return nil
+}
+
+// sectionParentMap collects the parent pointers after all ids are collected
+// (a parent may be defined later in the list): no self-parent, no dangling id.
+func sectionParentMap(sections []DashboardSection, seenSection map[string]bool) (map[string]string, error) {
 	parentOf := make(map[string]string, len(sections))
 	for _, s := range sections {
 		if s.Parent == "" {
 			continue
 		}
 		if s.Parent == s.ID {
-			return fmt.Errorf("section %q cannot be its own parent", s.ID)
+			return nil, fmt.Errorf("section %q cannot be its own parent", s.ID)
 		}
 		if !seenSection[s.Parent] {
-			return fmt.Errorf("section %q references unknown parent %q", s.ID, s.Parent)
+			return nil, fmt.Errorf("section %q references unknown parent %q", s.ID, s.Parent)
 		}
 		parentOf[s.ID] = s.Parent
 	}
-	// Cycle walk over the parent graph, memoized: 1 = on the current chain,
-	// 2 = the chain resolves to a top-level section. Every section gets one
-	// walk regardless of depth, so unbounded nesting costs nothing extra.
+	return parentOf, nil
+}
+
+// validateSectionCycles walks the parent graph, memoized: 1 = on the current
+// chain, 2 = the chain resolves to a top-level section. Every section gets
+// one walk regardless of depth, so unbounded nesting costs nothing extra.
+func validateSectionCycles(sections []DashboardSection, parentOf map[string]string) error {
 	state := make(map[string]int, len(sections))
 	for _, s := range sections {
 		chain := []string{}
@@ -471,28 +504,8 @@ func (r *Registry) dashStoreName() string {
 // warning line), so GET always serves the layout rendering uses.
 func (r *Registry) loadDashboardConfig() *DashboardConfig {
 	def := defaultDashboardConfig()
-	var data []byte
-	switch {
-	case r.dashDB != nil:
-		d, exists, err := dashConfigLoad(r.dashDB)
-		if err != nil {
-			log.Printf("[golens] warning: cannot read dashboard config from %s: %v; using defaults", r.dashStoreName(), err)
-			return def
-		}
-		if !exists {
-			return def
-		}
-		data = d
-	case r.dashPath != "":
-		d, err := os.ReadFile(r.dashPath)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				log.Printf("[golens] warning: cannot read dashboard config %s: %v; using defaults", r.dashStoreName(), err)
-			}
-			return def
-		}
-		data = d
-	default:
+	data, ok := r.readDashboardConfig()
+	if !ok {
 		return def
 	}
 	var d DashboardConfig
@@ -528,6 +541,34 @@ func (r *Registry) loadDashboardConfig() *DashboardConfig {
 	}
 	r.dashSaved = true
 	return &d
+}
+
+// readDashboardConfig fetches the raw document bytes from the active store:
+// the sqlite database when configured, else the file. ok is false when no
+// document exists (empty store, missing file, memory-only mode) or the store
+// is unreadable — a broken dashboard document must never crash startup, so
+// read failures are logged and treated as "no document".
+func (r *Registry) readDashboardConfig() ([]byte, bool) {
+	switch {
+	case r.dashDB != nil:
+		d, exists, err := dashConfigLoad(r.dashDB)
+		if err != nil {
+			log.Printf("[golens] warning: cannot read dashboard config from %s: %v; using defaults", r.dashStoreName(), err)
+			return nil, false
+		}
+		return d, exists
+	case r.dashPath != "":
+		d, err := os.ReadFile(r.dashPath)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[golens] warning: cannot read dashboard config %s: %v; using defaults", r.dashStoreName(), err)
+			}
+			return nil, false
+		}
+		return d, true
+	default:
+		return nil, false
+	}
 }
 
 // seedSections resolves the preset chain: the Go-API preset wins over the
@@ -607,133 +648,194 @@ func (r *Registry) dashboardConfigHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		switch req.Method {
 		case http.MethodGet:
-			r.dashMu.Lock()
-			// Project the effective section list onto a copy: the stored
-			// document stays pristine until a PUT, but clients always see
-			// the layout rendering uses (preset-seeded while unsaved).
-			d := *r.dash
-			d.Sections = r.effectiveSections(r.dash)
-			r.dashMu.Unlock()
-			writeJSON(w, &d)
+			r.dashboardConfigGet(w)
 
 		case http.MethodPut:
-			var d DashboardConfig
-			if err := json.NewDecoder(req.Body).Decode(&d); err != nil {
-				writeJSONError(w, "invalid JSON", http.StatusBadRequest)
-				return
-			}
-			if d.Version != 1 {
-				writeJSONError(w, "version must be 1", http.StatusBadRequest)
-				return
-			}
-			if len(d.Panels) > r.cfg.MaxMetrics {
-				writeJSONError(w, "too many panels", http.StatusBadRequest)
-				return
-			}
-			for i := range d.Panels {
-				p := &d.Panels[i]
-				if p.ID == "" {
-					writeJSONError(w, "panel id is required", http.StatusBadRequest)
-					return
-				}
-				if p.Metric == "" {
-					writeJSONError(w, "panel metric is required", http.StatusBadRequest)
-					return
-				}
-				if !validPanelChartTypes[p.ChartType] {
-					writeJSONError(w, "panel chart_type must be one of: line, bars, gauge, big-number", http.StatusBadRequest)
-					return
-				}
-				// Sizes are normalized here, so the stored document always
-				// carries the canonical width×height vocabulary; the legacy
-				// presets are read, never written.
-				s, ok := gridSize(p.Size)
-				if !ok {
-					writeJSONError(w, "panel size must be a width×height span (width 2-12 even; height 2-12 even — e.g. 8x4) or a legacy preset (sm, md, lg)", http.StatusBadRequest)
-					return
-				}
-				p.Size = s
-			}
-			if !validHTTPCardViews[d.HTTPCardView] {
-				writeJSONError(w, "http_card_view must be breakdown or totals", http.StatusBadRequest)
-				return
-			}
-			if !validTimeframes[d.Timeframe] {
-				writeJSONError(w, "timeframe must be a preset (5m,30m,1h,4h,12h,24h,1w), custom, or empty", http.StatusBadRequest)
-				return
-			}
-			for _, s := range d.Sections {
-				if !validTimeframes[s.Timeframe] {
-					writeJSONError(w, "section timeframe must be a preset (5m,30m,1h,4h,12h,24h,1w), custom, or empty", http.StatusBadRequest)
-					return
-				}
-			}
-			for metric, size := range d.CardSizes {
-				if size != "" && !validPanelSizes[size] {
-					writeJSONError(w, "card_sizes["+metric+"] must be a width×height span (width 2-12 even; height 2-12 even — e.g. 8x4) or empty", http.StatusBadRequest)
-					return
-				}
-			}
-			if err := validateDashboardSections(d.Sections, d.Panels); err != nil {
-				writeJSONError(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			if d.Order.AllMetrics == nil {
-				d.Order.AllMetrics = []string{}
-			}
-			if d.Order.Hooks == nil {
-				d.Order.Hooks = []string{}
-			}
-			if d.Order.Endpoints == nil {
-				d.Order.Endpoints = []string{}
-			}
-			if d.Panels == nil {
-				d.Panels = []DashboardPanel{}
-			}
-			if len(d.Sections) == 0 {
-				d.Sections = nil
-			}
-
-			// Persist first, mutate only on success: a failed persist must
-			// leave memory and disk consistent (GET keeps serving the last
-			// saved document).
-			r.dashMu.Lock()
-			defer r.dashMu.Unlock()
-			if err := r.persistDashboardConfig(&d); err != nil {
-				writeJSONError(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			r.dash = &d
-			r.dashSaved = true
-			writeJSON(w, &d)
+			r.dashboardConfigPut(w, req)
 
 		case http.MethodDelete:
-			r.dashMu.Lock()
-			defer r.dashMu.Unlock()
-			// Remove the persisted document instead of writing defaults: a
-			// missing document is the "no saved document" state, so presets
-			// re-seed after a reset (seed-once). The in-memory document
-			// falls back to defaults either way.
-			switch {
-			case r.dashDB != nil:
-				if err := dashConfigDelete(r.dashDB); err != nil {
-					writeJSONError(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-			case r.dashPath != "":
-				if err := os.Remove(r.dashPath); err != nil && !os.IsNotExist(err) {
-					writeJSONError(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
-			r.dash = defaultDashboardConfig()
-			r.dashSaved = false
-			w.WriteHeader(http.StatusNoContent)
+			r.dashboardConfigDelete(w)
 
 		default:
 			writeJSONError(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	}
+}
+
+// dashboardConfigGet serves GET: the stored document with the effective
+// section list projected onto a copy — the stored document stays pristine
+// until a PUT, but clients always see the layout rendering uses
+// (preset-seeded while unsaved).
+func (r *Registry) dashboardConfigGet(w http.ResponseWriter) {
+	r.dashMu.Lock()
+	d := *r.dash
+	d.Sections = r.effectiveSections(r.dash)
+	r.dashMu.Unlock()
+	writeJSON(w, &d)
+}
+
+// dashboardConfigPut serves PUT: decode, validate, normalize, then persist.
+// Persist happens under the lock and mutates memory only on success, so a
+// failed persist leaves memory and disk consistent (GET keeps serving the
+// last saved document).
+func (r *Registry) dashboardConfigPut(w http.ResponseWriter, req *http.Request) {
+	d, ok := decodeDashboardConfig(w, req)
+	if !ok {
+		return
+	}
+	if !validateDashboardPut(r.cfg.MaxMetrics, &d, w) {
+		return
+	}
+	normalizeDashboardPut(&d)
+
+	r.dashMu.Lock()
+	defer r.dashMu.Unlock()
+	if err := r.persistDashboardConfig(&d); err != nil {
+		writeJSONError(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	r.dash = &d
+	r.dashSaved = true
+	writeJSON(w, &d)
+}
+
+// decodeDashboardConfig decodes the PUT body and enforces the document
+// version. It writes the error response itself and reports whether the
+// request may proceed.
+func decodeDashboardConfig(w http.ResponseWriter, req *http.Request) (DashboardConfig, bool) {
+	var d DashboardConfig
+	if err := json.NewDecoder(req.Body).Decode(&d); err != nil {
+		writeJSONError(w, "invalid JSON", http.StatusBadRequest)
+		return d, false
+	}
+	if d.Version != 1 {
+		writeJSONError(w, "version must be 1", http.StatusBadRequest)
+		return d, false
+	}
+	return d, true
+}
+
+// validateDashboardPut enforces the PUT document's field vocabulary: panel
+// limits and fields, the HTTP card view, timeframes (document and per
+// section), card sizes, and the section layout contract. It writes the error
+// response itself and reports whether the request may proceed.
+func validateDashboardPut(maxMetrics int, d *DashboardConfig, w http.ResponseWriter) bool {
+	if len(d.Panels) > maxMetrics {
+		writeJSONError(w, "too many panels", http.StatusBadRequest)
+		return false
+	}
+	for i := range d.Panels {
+		if !validatePanelPut(&d.Panels[i], w) {
+			return false
+		}
+	}
+	if !validateDashboardPutViews(d, w) {
+		return false
+	}
+	if err := validateDashboardSections(d.Sections, d.Panels); err != nil {
+		writeJSONError(w, err.Error(), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// validateDashboardPutViews checks the document-level view vocabulary: the
+// HTTP card view, the document timeframe, per-section timeframes, and the
+// card_sizes spans.
+func validateDashboardPutViews(d *DashboardConfig, w http.ResponseWriter) bool {
+	if !validHTTPCardViews[d.HTTPCardView] {
+		writeJSONError(w, "http_card_view must be breakdown or totals", http.StatusBadRequest)
+		return false
+	}
+	if !validTimeframes[d.Timeframe] {
+		writeJSONError(w, "timeframe must be a preset (5m,30m,1h,4h,12h,24h,1w), custom, or empty", http.StatusBadRequest)
+		return false
+	}
+	for _, s := range d.Sections {
+		if !validTimeframes[s.Timeframe] {
+			writeJSONError(w, "section timeframe must be a preset (5m,30m,1h,4h,12h,24h,1w), custom, or empty", http.StatusBadRequest)
+			return false
+		}
+	}
+	for metric, size := range d.CardSizes {
+		if size != "" && !validPanelSizes[size] {
+			writeJSONError(w, "card_sizes["+metric+"] must be a width×height span (width 2-12 even; height 2-12 even — e.g. 8x4) or empty", http.StatusBadRequest)
+			return false
+		}
+	}
+	return true
+}
+
+// validatePanelPut validates and size-normalizes one PUT panel. Sizes are
+// normalized here, so the stored document always carries the canonical
+// width×height vocabulary; the legacy presets are read, never written. It
+// writes the error response itself and reports whether the request may
+// proceed.
+func validatePanelPut(p *DashboardPanel, w http.ResponseWriter) bool {
+	if p.ID == "" {
+		writeJSONError(w, "panel id is required", http.StatusBadRequest)
+		return false
+	}
+	if p.Metric == "" {
+		writeJSONError(w, "panel metric is required", http.StatusBadRequest)
+		return false
+	}
+	if !validPanelChartTypes[p.ChartType] {
+		writeJSONError(w, "panel chart_type must be one of: line, bars, gauge, big-number", http.StatusBadRequest)
+		return false
+	}
+	s, ok := gridSize(p.Size)
+	if !ok {
+		writeJSONError(w, "panel size must be a width×height span (width 2-12 even; height 2-12 even — e.g. 8x4) or a legacy preset (sm, md, lg)", http.StatusBadRequest)
+		return false
+	}
+	p.Size = s
+	return true
+}
+
+// normalizeDashboardPut fills the document's nil collections with empty ones
+// so the persisted JSON carries arrays, not nulls; an empty section list is
+// dropped so the document renders the built-in defaults.
+func normalizeDashboardPut(d *DashboardConfig) {
+	if d.Order.AllMetrics == nil {
+		d.Order.AllMetrics = []string{}
+	}
+	if d.Order.Hooks == nil {
+		d.Order.Hooks = []string{}
+	}
+	if d.Order.Endpoints == nil {
+		d.Order.Endpoints = []string{}
+	}
+	if d.Panels == nil {
+		d.Panels = []DashboardPanel{}
+	}
+	if len(d.Sections) == 0 {
+		d.Sections = nil
+	}
+}
+
+// dashboardConfigDelete serves DELETE: remove the persisted document instead
+// of writing defaults — a missing document is the "no saved document" state,
+// so presets re-seed after a reset (seed-once). The in-memory document falls
+// back to defaults either way.
+func (r *Registry) dashboardConfigDelete(w http.ResponseWriter) {
+	r.dashMu.Lock()
+	defer r.dashMu.Unlock()
+	switch {
+	case r.dashDB != nil:
+		if err := dashConfigDelete(r.dashDB); err != nil {
+			writeJSONError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	case r.dashPath != "":
+		if err := os.Remove(r.dashPath); err != nil && !os.IsNotExist(err) {
+			writeJSONError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	r.dash = defaultDashboardConfig()
+	r.dashSaved = false
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // DashboardConfigHTTPHandler returns the dashboard layout config handler

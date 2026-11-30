@@ -66,28 +66,34 @@ func (a *aggregator) add(name string, v float64, m *Metric) {
 	// instead of plateauing at the same growing totals.
 	if m != nil && m.Type == HistogramType {
 		m.value.mu.RLock()
-		state := a.lastHist[name]
-		if state == nil || state.m != m {
-			// New metric or a re-registered one (fresh instance whose
-			// counters restarted at 0): baseline from zero, all current
-			// counts belong to this window.
-			state = &histState{m: m, last: make(map[float64]int64)}
-			a.lastHist[name] = state
-		}
-		apply := func(bound float64, cur int64) {
-			delta := cur - state.last[bound]
-			if delta < 0 {
-				delta = cur // defensive: counter went backwards on this instance
-			}
-			state.last[bound] = cur
-			w.histogramBuckets[bound] += delta
-		}
-		for bound, counter := range m.value.hist {
-			apply(bound, counter.Load())
-		}
-		apply(histOverflowBound, m.value.overflow.Load())
+		a.captureHistogramBuckets(name, w, m)
 		m.value.mu.RUnlock()
 	}
+}
+
+// captureHistogramBuckets records the window's per-bucket deltas for a
+// histogram metric. Caller holds m.value.mu (read) and a.mu (write).
+func (a *aggregator) captureHistogramBuckets(name string, w *window, m *Metric) {
+	state := a.lastHist[name]
+	if state == nil || state.m != m {
+		// New metric or a re-registered one (fresh instance whose
+		// counters restarted at 0): baseline from zero, all current
+		// counts belong to this window.
+		state = &histState{m: m, last: make(map[float64]int64)}
+		a.lastHist[name] = state
+	}
+	apply := func(bound float64, cur int64) {
+		delta := cur - state.last[bound]
+		if delta < 0 {
+			delta = cur // defensive: counter went backwards on this instance
+		}
+		state.last[bound] = cur
+		w.histogramBuckets[bound] += delta
+	}
+	for bound, counter := range m.value.hist {
+		apply(bound, counter.Load())
+	}
+	apply(histOverflowBound, m.value.overflow.Load())
 }
 
 // buckets converts the window's histogram counts to storage slice format.

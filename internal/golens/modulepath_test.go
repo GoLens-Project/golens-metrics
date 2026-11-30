@@ -20,11 +20,12 @@ const (
 	canonicalModulePath = "github.com/GoLens-Project/golens-metrics"
 )
 
-// modulePath reads the module directive from go.mod in the repository root
-// (the package directory the test binary runs from).
+// modulePath reads the module directive from go.mod in the repository root.
+// The test binary runs from this package directory (internal/golens), so the
+// root is two levels up.
 func modulePath(t *testing.T) string {
 	t.Helper()
-	data, err := os.ReadFile("go.mod")
+	data, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
@@ -45,7 +46,7 @@ func TestModulePathRename(t *testing.T) {
 	})
 
 	t.Run("no source file imports the legacy path", func(t *testing.T) {
-		err := filepath.WalkDir(".", func(path string, d os.DirEntry, err error) error {
+		err := filepath.WalkDir(filepath.Join("..", ".."), func(path string, d os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -84,7 +85,7 @@ func TestModulePathRename(t *testing.T) {
 	})
 
 	t.Run("README references the current path, not the legacy one", func(t *testing.T) {
-		data, err := os.ReadFile("README.md")
+		data, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
 		if err != nil {
 			t.Fatalf("read README.md: %v", err)
 		}

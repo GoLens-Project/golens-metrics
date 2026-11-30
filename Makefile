@@ -1,4 +1,4 @@
-.PHONY: all build test test-race cover vet fmt lint tidy tidy-check ci example clean
+.PHONY: all build test test-race cover vet fmt lint cyclo tidy tidy-check mutate-go mutate-js mutate ci example clean
 
 all: build test
 
@@ -42,6 +42,10 @@ fmt:
 lint:
 	golangci-lint run ./...
 
+## cyclo: print the cyclomatic complexity report (the gate itself rides `make test`)
+cyclo:
+	go test -run TestCyclomaticComplexity -v .
+
 ## tidy: ensure go.mod/go.sum are clean
 tidy:
 	go mod tidy
@@ -50,6 +54,21 @@ tidy:
 tidy-check:
 	go mod tidy
 	@git diff --exit-code go.mod go.sum || (echo "go.mod/go.sum not tidy — run 'make tidy' and commit" && exit 1)
+
+## mutate-go: run golens-mutant + gremlins over the Go module (deliberate act, not a per-PR gate;
+## fails below the mutation thresholds — gremlins exit 10 efficacy / exit 11 mcover — see mutant-go.yaml)
+mutate-go:
+	command -v gremlins >/dev/null 2>&1 || { echo "gremlins not installed; install: go install github.com/go-gremlins/gremlins/cmd/gremlins@latest"; exit 1; }
+	mutant --exempt '.work/**' --config mutant-go.yaml
+
+## mutate-js: run golens-mutant + StrykerJS over the hand-written dashboard scripts
+## (dormant until testing-toolchain.md lands: needs package.json and the node:test suites;
+## dry-run today: mutant --config mutant-js.yaml --dry-run)
+mutate-js:
+	mutant --config mutant-js.yaml
+
+## mutate: run both mutation engines sequentially
+mutate: mutate-go mutate-js
 
 ## ci: run the full CI pipeline locally (build → vet → tidy-check → lint → race tests)
 ci: build vet tidy-check lint test-race
