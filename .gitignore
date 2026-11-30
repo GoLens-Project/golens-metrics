@@ -7,6 +7,12 @@ coverage.out
 coverage.html
 *.out
 
+# Mutation testing artifacts (golens-mutant workspace + reports, gremlins output)
+.work/
+reports/
+gremlins.json
+.mutant-cache/
+
 # SQLite databases created by the demo / tests
 *.db
 *.db-journal

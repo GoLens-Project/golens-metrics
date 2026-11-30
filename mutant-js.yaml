@@ -1,0 +1,54 @@
+# golens-mutant configuration — dashboard JS mutation testing via StrykerJS
+# (task: 20261127-2119-mutant-mutation-testing.md)
+#
+# Q-C2 = A: wired now, activated live once testing-toolchain.md lands (it creates
+# package.json — this config's package_marker — and the node:test suites).
+# Acceptance until then: config shape + `mutant --config mutant-js.yaml --dry-run`.
+mutation:
+  target_roots: ["."]
+  package_marker: package.json
+  file_patterns:
+    - "internal/golens/ui/static/dashboard.js"
+    - "internal/golens/ui/static/alerts.js"
+    - "internal/golens/ui/static/common.js"
+  file_exclude_patterns: ["internal/golens/ui/static/*.min.js"]
+  # Suite paths are defined by testing-toolchain.md's file map — its "JS test
+  # directory outside internal/golens/ui/static/" (go:embed gotcha keeps test
+  # files out of the embedded assets). Entries carry that reference verbatim
+  # until that task lands; resolve them in-sandbox then.
+  tests:
+    internal/golens/ui/static/dashboard.js: "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — dashboard.js suite>"
+    internal/golens/ui/static/alerts.js: "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — alerts.js suite>"
+    internal/golens/ui/static/common.js: "<testing-toolchain.md: JS test directory outside internal/golens/ui/static/ — common.js suite>"
+  commands:
+    # Sanity first: the suite must be green before any mutant runs.
+    - "node --test {tests}"
+    # Stryker mutates exactly one file per run (--mutate), so the three scripts
+    # execute serially; exit code 1 below thresholds.break (see stryker.conf.json).
+    - "npx stryker run --mutate {abs_file} --testFiles {tests}"
+  timeout:
+    duration: 30m
+    on_timeout: continue
+  results:
+    by_exit_code:
+      "0": survived
+      "1": killed
+
+workspace:
+  sync_exclude_patterns: [".git", "node_modules", "reports", ".work"]
+
+# Each JS mutant uses ~500 MB RAM (task planning assumption); the three scripts
+# mutate serially under Stryker's per-file --mutate, so peak JS worker RSS is
+# ~500 MB plus Node/Stryker overhead. mutant gates worker spawn on live free RAM.
+resources:
+  min_free_ram_mb: 512
+  memory_budget_per_step_mb: 0
+
+scheduling:
+  concurrent_packages: 1
+
+reports:
+  dir: reports/js
+
+resume:
+  enabled: true
