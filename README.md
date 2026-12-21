@@ -1,4 +1,21 @@
 # GoLens
+> [!WARNING]
+> **This project has moved.** golens-metrics was renamed **eyes** and now lives at [daedalus-garage/eyes](https://github.com/daedalus-garage/eyes) (cutover 2026-12-21). This repository is kept for historical reference; new issues, PRs, and releases belong to the new repo. Everything created before the cutover — import paths pinned in downstream `go.mod`s, SQLite roll-up databases (`golens.db`), `golens.yaml` configs, and saved dashboard documents — uses the old names in the table below; everything after uses the new ones.
+>
+> Pull the current version from the new module path:
+>
+> ```sh
+> go get github.com/daedalus-garage/eyes@latest
+> ```
+>
+> | Old name | New name |
+> | --- | --- |
+> | `github.com/GoLens-Project/golens-metrics` (module and repo) | `github.com/daedalus-garage/eyes` |
+> | `golens` (the Go package and import alias) | `golens` (unchanged — only the module and repo carry the `eyes` name) |
+> | `golens.db` / `golens.yaml` (database and config file names) | unchanged (kept so existing databases and configs stay valid) |
+>
+> Current usage docs: [the new README](https://github.com/daedalus-garage/eyes#readme) and the [pkg.go.dev reference](https://pkg.go.dev/github.com/daedalus-garage/eyes).
+
 
 [![CI](https://github.com/GoLens-Project/golens-metrics/actions/workflows/ci.yml/badge.svg)](https://github.com/GoLens-Project/golens-metrics/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/GoLens-Project/golens-metrics.svg)](https://pkg.go.dev/github.com/GoLens-Project/golens-metrics)
